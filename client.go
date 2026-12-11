@@ -180,6 +180,23 @@ type Config struct {
 	// Default: false. When true, detailed request/response information
 	// will be logged if a Logger is provided.
 	Debug bool
+
+	// ContainerPollInterval is how long the Create*Post methods wait between
+	// checks of a new container's status before publishing it (optional).
+	// Default: 0, which means DefaultContainerPollInterval (1 second).
+	// Image and text containers are often ready in less than a second, so a
+	// shorter interval publishes those posts sooner at the cost of a few more
+	// status requests. Whatever the interval, the methods stop checking after
+	// about 30 seconds. Allowed values: 100 milliseconds to 30 seconds.
+	ContainerPollInterval time.Duration
+
+	// SkipPostFetch skips fetching a post again after publishing it (optional).
+	// Default: false. By default every method that publishes a post (the
+	// Create*Post methods, CreateQuotePost, CreateReply, ReplyToPost and
+	// RepostPost) fetches the new post with GetPost and returns it. When
+	// true, they return a Post holding only the ID instead, which saves one
+	// request per post.
+	SkipPostFetch bool
 }
 
 // RetryConfig defines retry behavior for failed requests with exponential backoff.
@@ -437,6 +454,13 @@ func (c *Config) Validate() error {
 
 	if c.MaxResponseBodySize < 0 {
 		return fmt.Errorf("MaxResponseBodySize must not be negative")
+	}
+
+	// Zero means the default interval, so only a set value is checked
+	if c.ContainerPollInterval != 0 &&
+		(c.ContainerPollInterval < minContainerPollInterval || c.ContainerPollInterval > containerPollTimeout) {
+		return fmt.Errorf("ContainerPollInterval must be between %s and %s, or 0 for the default",
+			minContainerPollInterval, containerPollTimeout)
 	}
 
 	if c.RetryConfig != nil {
