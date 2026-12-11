@@ -11,26 +11,79 @@ import (
 )
 
 // publishFlowServer answers the create, status, publish and post GET requests
-// of the publishing flows and counts each kind of request. A container reports
-// IN_PROGRESS for its first inProgress status requests, then FINISHED. The
-// post GET answers with postStatus.
+// of the publishing flows and counts each kind of request. Each container
+// reports IN_PROGRESS for its first inProgress status requests, then FINISHED,
+// and the server keeps the arrival time of every status request by container.
+// The post GET answers with postStatus.
 type publishFlowServer struct {
 	mu         sync.Mutex
 	counts     map[string]int
+	checks     map[string][]time.Time
 	inProgress int
 	postStatus int
 }
 
 func newPublishFlowServer() *publishFlowServer {
-	return &publishFlowServer{counts: map[string]int{}, postStatus: http.StatusOK}
+	return &publishFlowServer{
+		counts:     map[string]int{},
+		checks:     map[string][]time.Time{},
+		postStatus: http.StatusOK,
+	}
 }
 
-// count adds one request of the given kind and returns how many there are now.
-func (s *publishFlowServer) count(kind string) int {
+func (s *publishFlowServer) count(kind string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.counts[kind]++
-	return s.counts[kind]
+}
+
+// statusCheck records a status request for the container and returns how many
+// it has had so far.
+func (s *publishFlowServer) statusCheck(containerID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.counts["status"]++
+	s.checks[containerID] = append(s.checks[containerID], time.Now())
+	return len(s.checks[containerID])
+}
+
+// waits returns the time between each status request for the container and
+// the one after it.
+func (s *publishFlowServer) waits(containerID string) []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	times := s.checks[containerID]
+	var gaps []time.Duration
+	for i := 1; i < len(times); i++ {
+		gaps = append(gaps, times[i].Sub(times[i-1]))
+	}
+	return gaps
+}
+
+// checkWaits fails the test unless the container had wantChecks status
+// requests, each at least interval after the one before. For an interval
+// shorter than the default it also wants one wait shorter than the default,
+// which no wait can be if the default interval was used instead. Asking this
+// of one wait only keeps the test steady on a slow machine.
+func (s *publishFlowServer) checkWaits(t *testing.T, containerID string, wantChecks int, interval time.Duration) {
+	t.Helper()
+	gaps := s.waits(containerID)
+	if len(gaps) != wantChecks-1 {
+		t.Fatalf("container %s: %d status requests, want %d", containerID, len(gaps)+1, wantChecks)
+	}
+	shortest := gaps[0]
+	for _, gap := range gaps {
+		if gap < interval {
+			t.Errorf("container %s: waited %s between checks, want at least %s", containerID, gap, interval)
+		}
+		if gap < shortest {
+			shortest = gap
+		}
+	}
+	if interval < DefaultContainerPollInterval && shortest >= DefaultContainerPollInterval {
+		t.Errorf("container %s: shortest wait between checks was %s, want less than the default of %s",
+			containerID, shortest, DefaultContainerPollInterval)
+	}
 }
 
 func (s *publishFlowServer) snapshot() map[string]int {
@@ -70,7 +123,7 @@ func (s *publishFlowServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"new_post","text":"hi","permalink":"https://threads.net/p/1"}`))
 	case r.Method == "GET":
 		status := ContainerStatusFinished
-		if s.count("status") <= s.inProgress {
+		if s.statusCheck(id) <= s.inProgress {
 			status = ContainerStatusInProgress
 		}
 		_, _ = w.Write([]byte(`{"id":"` + id + `","status":"` + status + `"}`))
@@ -108,8 +161,7 @@ func TestContainerPoll(t *testing.T) {
 		{"set to the default", time.Second, 30, time.Second},
 		{"250 ms", 250 * time.Millisecond, 120, 250 * time.Millisecond},
 		{"shortest allowed", 100 * time.Millisecond, 300, 100 * time.Millisecond},
-		{"does not divide 30 s", 7 * time.Second, 5, 7 * time.Second},
-		{"longest allowed", 30 * time.Second, 1, 30 * time.Second},
+		{"does not divide 30 s", 700 * time.Millisecond, 43, 700 * time.Millisecond},
 	}
 
 	for _, tt := range tests {
@@ -133,9 +185,10 @@ func TestConfigValidate_ContainerPollInterval(t *testing.T) {
 		{0, false},
 		{100 * time.Millisecond, false},
 		{250 * time.Millisecond, false},
-		{30 * time.Second, false},
+		{time.Second, false},
 		{99 * time.Millisecond, true},
-		{31 * time.Second, true},
+		{time.Second + time.Millisecond, true},
+		{30 * time.Second, true},
 		{-time.Second, true},
 	}
 
@@ -177,9 +230,7 @@ func TestCreateImagePost_DefaultPolling(t *testing.T) {
 	server.inProgress = 1
 	client := testClient(t, server)
 
-	start := time.Now()
 	post, err := createImage(client)
-	elapsed := time.Since(start)
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -191,9 +242,7 @@ func TestCreateImagePost_DefaultPolling(t *testing.T) {
 	if got := server.snapshot(); !reflect.DeepEqual(got, want) {
 		t.Errorf("requests = %v, want %v", got, want)
 	}
-	if elapsed < DefaultContainerPollInterval {
-		t.Errorf("took %s, want at least the default interval of %s", elapsed, DefaultContainerPollInterval)
-	}
+	server.checkWaits(t, "parent", 2, DefaultContainerPollInterval)
 }
 
 // TestCreateImagePost_ShorterPollInterval checks that a configured interval
@@ -201,13 +250,11 @@ func TestCreateImagePost_DefaultPolling(t *testing.T) {
 func TestCreateImagePost_ShorterPollInterval(t *testing.T) {
 	const interval = 100 * time.Millisecond
 	server := newPublishFlowServer()
-	server.inProgress = 3
+	server.inProgress = 4
 	client := testClient(t, server)
 	overrideConfig(client, func(cfg *Config) { cfg.ContainerPollInterval = interval })
 
-	start := time.Now()
 	post, err := createImage(client)
-	elapsed := time.Since(start)
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -215,38 +262,29 @@ func TestCreateImagePost_ShorterPollInterval(t *testing.T) {
 	if post.ID != "new_post" {
 		t.Errorf("post ID = %q, want new_post", post.ID)
 	}
-	want := map[string]int{"create": 1, "status": 4, "publish": 1, "post": 1}
+	want := map[string]int{"create": 1, "status": 5, "publish": 1, "post": 1}
 	if got := server.snapshot(); !reflect.DeepEqual(got, want) {
 		t.Errorf("requests = %v, want %v", got, want)
 	}
-	// Three waits of 100 ms. One default wait alone would take a second.
-	if elapsed < 3*interval || elapsed >= DefaultContainerPollInterval {
-		t.Errorf("took %s, want between %s and %s", elapsed, 3*interval, DefaultContainerPollInterval)
-	}
+	server.checkWaits(t, "parent", 5, interval)
 }
 
 // TestCreateCarouselPost_ShorterPollInterval checks that the configured
 // interval also applies to a carousel's children and to its own container.
 func TestCreateCarouselPost_ShorterPollInterval(t *testing.T) {
+	const interval = 100 * time.Millisecond
 	server := newPublishFlowServer()
-	server.inProgress = 3
+	server.inProgress = 4
 	client := testClient(t, server)
-	overrideConfig(client, func(cfg *Config) { cfg.ContainerPollInterval = 100 * time.Millisecond })
+	overrideConfig(client, func(cfg *Config) { cfg.ContainerPollInterval = interval })
 
-	start := time.Now()
-	_, err := createCarousel(client)
-	elapsed := time.Since(start)
-
-	if err != nil {
+	if _, err := createCarousel(client); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Two children and the carousel itself are each checked until FINISHED:
-	// three IN_PROGRESS answers in total, then one FINISHED answer for each.
-	if got := server.snapshot()["status"]; got != 6 {
-		t.Errorf("status requests = %d, want 6", got)
-	}
-	if elapsed >= DefaultContainerPollInterval {
-		t.Errorf("took %s, want less than one default interval of %s", elapsed, DefaultContainerPollInterval)
+
+	// Both children and the carousel's own container are checked five times.
+	for _, containerID := range []string{"child_1", "child_2", "parent"} {
+		server.checkWaits(t, containerID, 5, interval)
 	}
 }
 

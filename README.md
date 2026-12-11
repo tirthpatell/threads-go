@@ -325,7 +325,7 @@ config.ContainerPollInterval = 250 * time.Millisecond // default: 1 second
 config.SkipPostFetch = true                           // default: false
 ```
 
-Before publishing, the `Create*Post` methods check the new container's status until it is ready, once a second for about 30 seconds. Image and text containers are often ready in less than a second, so a shorter `ContainerPollInterval` (100 ms at the least) publishes those posts sooner, at the cost of a few more status requests. After publishing, the methods fetch the new post with `GetPost` and return it; with `SkipPostFetch` they return a `Post` holding only the ID and skip that request.
+Before publishing, the `Create*Post` methods check the new container's status until it is ready, once a second for about 30 seconds. Image and text containers are often ready in less than a second, so a shorter `ContainerPollInterval` (between 100 ms and 1 second) publishes those posts sooner, at the cost of a few more status requests. After publishing, the methods fetch the new post with `GetPost` and return it; with `SkipPostFetch` they return a `Post` holding only the ID and skip that request.
 
 For advanced configuration including retry logic, custom logging, and token storage, see the [GoDoc documentation](https://pkg.go.dev/github.com/tirthpatell/threads-go).
 

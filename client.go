@@ -187,7 +187,7 @@ type Config struct {
 	// Image and text containers are often ready in less than a second, so a
 	// shorter interval publishes those posts sooner at the cost of a few more
 	// status requests. Whatever the interval, the methods stop checking after
-	// about 30 seconds. Allowed values: 100 milliseconds to 30 seconds.
+	// about 30 seconds. Allowed values: 100 milliseconds to 1 second.
 	ContainerPollInterval time.Duration
 
 	// SkipPostFetch skips fetching a post again after publishing it (optional).
@@ -458,9 +458,9 @@ func (c *Config) Validate() error {
 
 	// Zero means the default interval, so only a set value is checked
 	if c.ContainerPollInterval != 0 &&
-		(c.ContainerPollInterval < minContainerPollInterval || c.ContainerPollInterval > containerPollTimeout) {
+		(c.ContainerPollInterval < minContainerPollInterval || c.ContainerPollInterval > maxContainerPollInterval) {
 		return fmt.Errorf("ContainerPollInterval must be between %s and %s, or 0 for the default",
-			minContainerPollInterval, containerPollTimeout)
+			minContainerPollInterval, maxContainerPollInterval)
 	}
 
 	if c.RetryConfig != nil {
