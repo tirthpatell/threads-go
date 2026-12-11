@@ -38,7 +38,8 @@ func (c *Client) CreateTextPost(ctx context.Context, content *TextPostContent) (
 	}
 
 	// Wait for container to be ready
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), DefaultContainerPollMaxAttempts, DefaultContainerPollInterval); err != nil {
+	pollAttempts, pollInterval := c.containerPoll()
+	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
 		return nil, fmt.Errorf("container not ready for publishing: %w", err)
 	}
 
@@ -75,7 +76,8 @@ func (c *Client) CreateImagePost(ctx context.Context, content *ImagePostContent)
 	}
 
 	// Wait for container to be ready
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), DefaultContainerPollMaxAttempts, DefaultContainerPollInterval); err != nil {
+	pollAttempts, pollInterval := c.containerPoll()
+	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
 		return nil, fmt.Errorf("container not ready for publishing: %w", err)
 	}
 
@@ -112,7 +114,8 @@ func (c *Client) CreateVideoPost(ctx context.Context, content *VideoPostContent)
 	}
 
 	// Wait for container to be ready
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), DefaultContainerPollMaxAttempts, DefaultContainerPollInterval); err != nil {
+	pollAttempts, pollInterval := c.containerPoll()
+	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
 		return nil, fmt.Errorf("container not ready for publishing: %w", err)
 	}
 
@@ -152,10 +155,11 @@ func (c *Client) CreateCarouselPost(ctx context.Context, content *CarouselPostCo
 	results := make(chan childResult, len(content.Children))
 	childCtx, cancelChildren := context.WithCancel(ctx)
 	defer cancelChildren()
+	pollAttempts, pollInterval := c.containerPoll()
 
 	for i, childID := range content.Children {
 		go func(idx int, cID string) {
-			err := c.waitForContainerReady(childCtx, ContainerID(cID), DefaultContainerPollMaxAttempts, DefaultContainerPollInterval)
+			err := c.waitForContainerReady(childCtx, ContainerID(cID), pollAttempts, pollInterval)
 			results <- childResult{index: idx, id: cID, err: err}
 		}(i, childID)
 	}
@@ -189,7 +193,7 @@ func (c *Client) CreateCarouselPost(ctx context.Context, content *CarouselPostCo
 	}
 
 	// Wait for container to be ready
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), DefaultContainerPollMaxAttempts, DefaultContainerPollInterval); err != nil {
+	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
 		return nil, fmt.Errorf("container not ready for publishing: %w", err)
 	}
 
@@ -280,8 +284,7 @@ func (c *Client) RepostPost(ctx context.Context, postID PostID) (*Post, error) {
 		return nil, NewAPIError(resp.StatusCode, "Repost ID not returned", "API response missing repost ID", resp.RequestID)
 	}
 
-	// Fetch the created repost details
-	return c.GetPost(ctx, ConvertToPostID(repostResp.ID))
+	return c.fetchPublishedPost(ctx, repostResp.ID)
 }
 
 // CreateMediaContainer creates a media container for use in carousel posts
@@ -483,8 +486,7 @@ func (c *Client) createAndPublishTextPostDirectly(ctx context.Context, content *
 		return nil, NewAPIError(resp.StatusCode, "Post ID not returned", "API response missing post ID", resp.RequestID)
 	}
 
-	// Fetch the created post details
-	return c.GetPost(ctx, ConvertToPostID(post.ID))
+	return c.fetchPublishedPost(ctx, post.ID)
 }
 
 // createContainer is a helper method to create containers with given parameters
@@ -563,8 +565,31 @@ func (c *Client) publishContainer(ctx context.Context, containerID string) (*Pos
 		return nil, NewAPIError(resp.StatusCode, "Post ID not returned", "API response missing post ID", resp.RequestID)
 	}
 
-	// Fetch the created post details
-	return c.GetPost(ctx, ConvertToPostID(publishResp.ID))
+	return c.fetchPublishedPost(ctx, publishResp.ID)
+}
+
+// fetchPublishedPost returns the post the API has just published under postID:
+// the full post from GetPost, or with Config.SkipPostFetch set a Post holding
+// only the ID, without a request.
+func (c *Client) fetchPublishedPost(ctx context.Context, postID string) (*Post, error) {
+	if cfg := c.getConfig(); cfg != nil && cfg.SkipPostFetch {
+		return &Post{ID: postID}, nil
+	}
+	return c.GetPost(ctx, ConvertToPostID(postID))
+}
+
+// containerPoll returns how many times and how often the Create*Post methods
+// check a new container's status before publishing it. Without
+// Config.ContainerPollInterval these are the defaults; a configured interval
+// changes the number of checks so that the total stays at containerPollTimeout.
+func (c *Client) containerPoll() (maxAttempts int, interval time.Duration) {
+	interval = DefaultContainerPollInterval
+	if cfg := c.getConfig(); cfg != nil && cfg.ContainerPollInterval > 0 {
+		interval = cfg.ContainerPollInterval
+	}
+	// Round up, so the checks cover at least containerPollTimeout
+	maxAttempts = int((containerPollTimeout + interval - 1) / interval)
+	return maxAttempts, interval
 }
 
 // GetContainerStatus retrieves the status of a media container

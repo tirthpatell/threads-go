@@ -90,6 +90,14 @@ const (
 	// Container polling configuration
 	DefaultContainerPollMaxAttempts = 30              // Maximum number of polling attempts
 	DefaultContainerPollInterval    = 1 * time.Second // Interval between polling attempts
+
+	// Limits for Config.ContainerPollInterval. A configured interval can only
+	// shorten the wait between checks: the Create*Post methods stop checking
+	// after containerPollTimeout whatever the interval is, so a longer one
+	// would only mean fewer checks in the same time.
+	minContainerPollInterval = 100 * time.Millisecond
+	maxContainerPollInterval = DefaultContainerPollInterval
+	containerPollTimeout     = DefaultContainerPollMaxAttempts * DefaultContainerPollInterval
 )
 
 // Media Types
