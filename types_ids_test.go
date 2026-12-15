@@ -8,6 +8,7 @@ func TestResourceIDValidation(t *testing.T) {
 		"user":      func(value string) bool { return UserID(value).Valid() },
 		"container": func(value string) bool { return ContainerID(value).Valid() },
 		"location":  func(value string) bool { return LocationID(value).Valid() },
+		"trend":     func(value string) bool { return TrendID(value).Valid() },
 	}
 
 	validIDs := []string{

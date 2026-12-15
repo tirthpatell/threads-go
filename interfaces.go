@@ -14,6 +14,8 @@ type ClientInterface interface {
 	InsightsProvider
 	LocationManager
 	SearchProvider
+	TrendingProvider
+	EmbedProvider
 	RateLimitController
 }
 
@@ -221,6 +223,21 @@ type LocationManager interface {
 type SearchProvider interface {
 	// KeywordSearch searches posts by keyword
 	KeywordSearch(ctx context.Context, query string, opts *SearchOptions) (*PostsResponse, error)
+}
+
+// TrendingProvider handles trending topic operations
+type TrendingProvider interface {
+	// GetTrendingTopics retrieves the topics trending in a country
+	GetTrendingTopics(ctx context.Context, countryCode string) (*TrendingTopicsResponse, error)
+
+	// GetTrendingTopicPosts retrieves the posts of a trending topic
+	GetTrendingTopicPosts(ctx context.Context, trendID TrendID, opts *TrendingPostsOptions) (*PostsResponse, error)
+}
+
+// EmbedProvider handles oEmbed operations
+type EmbedProvider interface {
+	// GetOEmbed retrieves the embed HTML of a public post or profile
+	GetOEmbed(ctx context.Context, threadsURL string, opts *OEmbedOptions) (*OEmbedResponse, error)
 }
 
 // RateLimitController manages rate limiting behavior

@@ -101,7 +101,8 @@ func (b *ContainerBuilder) SetQuotePostID(quotePostID string) *ContainerBuilder 
 	return b
 }
 
-// SetLinkAttachment sets the link attachment
+// SetLinkAttachment sets the link attachment. A link to a Threads post quotes
+// that post instead, and is ignored when a quote post ID is also set.
 func (b *ContainerBuilder) SetLinkAttachment(linkURL string) *ContainerBuilder {
 	if linkURL != "" {
 		b.params.Set("link_attachment", linkURL)
