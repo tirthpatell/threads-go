@@ -13,7 +13,7 @@ Requires Go 1.21+. Tested on Go 1.21-1.24.
 
 ## Features
 
-- Complete API coverage (posts, users, replies, insights, locations, search)
+- Complete API coverage (posts, users, replies, insights, locations, search, trending topics, embeds)
 - GIF attachments (GIPHY), ghost posts, reply approvals, and AI-generated content labels
 - Fluent `ContainerBuilder` for advanced post creation
 - OAuth 2.0 flow and existing token support
@@ -77,7 +77,7 @@ err = client.GetLongLivedToken(ctx) // Convert to long-lived token
 
 ### App Access Tokens
 
-For APIs that require app-level auth instead of user tokens (e.g., oEmbed):
+For APIs that require app-level auth instead of user tokens. `GetTrendingTopics` and `GetTrendingTopicPosts` already use the app token on their own.
 
 ```go
 // Full API call (server-side only — exposes app secret)
@@ -193,6 +193,32 @@ tagResults, err := client.KeywordSearch(ctx, "#technology", &threads.SearchOptio
 
 // Location search
 locations, err := client.SearchLocations(ctx, "New York", nil, nil)
+```
+
+### Trending Topics
+
+Uses the app access token, so no user token is needed.
+
+```go
+// Topics trending in a country (two-letter code; see Meta's docs for the supported countries)
+topics, err := client.GetTrendingTopics(ctx, "US")
+
+// Top or recent posts of a trend (needs advanced access to the Threads Trending Topics feature)
+posts, err := client.GetTrendingTopicPosts(ctx, topics.Trends[0].TrendID, &threads.TrendingPostsOptions{
+    PostType: threads.TrendingPostTypeTop,
+})
+```
+
+### Embeds (oEmbed)
+
+Works for public posts (permalink or share link) and profiles. No access token is needed.
+
+```go
+embed, err := client.GetOEmbed(ctx, "https://www.threads.com/@meta/post/DDzbnVKx57R", &threads.OEmbedOptions{
+    MaxWidth: 400,                    // 320 to 658 pixels
+    Theme:    threads.OEmbedThemeAuto, // light (default), dark or auto
+})
+fmt.Println(embed.HTML)
 ```
 
 ### GIF Posts

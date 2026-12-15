@@ -76,6 +76,19 @@ func (id LocationID) Valid() bool {
 	return validResourceID(string(id))
 }
 
+// TrendID represents a unique identifier for a trending topic
+type TrendID string
+
+// String returns the string representation of the TrendID
+func (id TrendID) String() string {
+	return string(id)
+}
+
+// Valid reports whether the TrendID is non-empty and safe for use as a URL path segment.
+func (id TrendID) Valid() bool {
+	return validResourceID(string(id))
+}
+
 // ConvertToPostID safely converts a string to PostID
 func ConvertToPostID(s string) PostID {
 	return PostID(s)
@@ -94,4 +107,9 @@ func ConvertToContainerID(s string) ContainerID {
 // ConvertToLocationID safely converts a string to LocationID
 func ConvertToLocationID(s string) LocationID {
 	return LocationID(s)
+}
+
+// ConvertToTrendID safely converts a string to TrendID
+func ConvertToTrendID(s string) TrendID {
+	return TrendID(s)
 }

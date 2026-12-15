@@ -36,6 +36,10 @@ const (
 	// Search constraints
 	MinSearchTimestamp = 1688540400 // Minimum timestamp for search queries (July 5, 2023)
 
+	// oEmbed limits
+	MinOEmbedWidth = 320 // Minimum maxwidth of an embed in pixels
+	MaxOEmbedWidth = 658 // Maximum maxwidth of an embed in pixels
+
 	// Library version
 	Version = "1.14.0"
 
@@ -68,6 +72,9 @@ const (
 
 	// Reply fields (includes additional reply-specific fields)
 	ReplyFields = "id,media_product_type,media_type,media_url,permalink,username,text,timestamp,shortcode,thumbnail_url,children,is_quote_post,has_replies,root_post,replied_to,is_reply,is_reply_owned_by_me,reply_audience,quoted_post,reposted_post,gif_url,alt_text,hide_status,topic_tag,is_verified,profile_picture_url,reply_approval_status"
+
+	// Trending topic post fields
+	TrendingPostFields = "id,username,text,timestamp,media_type,media_url,gif_url,permalink"
 
 	// Container status fields
 	ContainerStatusFields = "id,status,error_message"
@@ -134,6 +141,7 @@ const (
 	ErrEmptyUserID      = "User ID is required"
 	ErrEmptyContainerID = "Container ID is required"
 	ErrEmptySearchQuery = "Search query is required"
+	ErrEmptyTrendID     = "Trend ID is required"
 )
 
 // API Error Codes returned by the Threads API

@@ -146,7 +146,9 @@ type PostContent struct {
 // TextPostContent represents content for text posts.
 // Set QuotedPostID to create a quote post, or leave empty for regular text posts.
 type TextPostContent struct {
-	Text                    string          `json:"text"`
+	Text string `json:"text"`
+	// LinkAttachment is shown as a link preview. A link to a Threads post quotes
+	// that post instead, and is ignored when QuotedPostID is also set.
 	LinkAttachment          string          `json:"link_attachment,omitempty"`
 	PollAttachment          *PollAttachment `json:"poll_attachment,omitempty"`
 	ReplyControl            ReplyControl    `json:"reply_control,omitempty"`
@@ -450,6 +452,68 @@ const (
 	// SearchModeTag treats query as topic tag
 	SearchModeTag SearchMode = "TAG"
 )
+
+// TrendingTopic is a topic currently trending on Threads in one country.
+type TrendingTopic struct {
+	TrendID TrendID `json:"trend_id"`
+	Title   string  `json:"title"`
+	// Description is not returned for every country.
+	Description string `json:"description,omitempty"`
+}
+
+// TrendingTopicsResponse is the response of GetTrendingTopics.
+type TrendingTopicsResponse struct {
+	Trends []TrendingTopic `json:"trends"`
+}
+
+// TrendingPostType selects which posts of a trending topic to return
+type TrendingPostType string
+
+const (
+	// TrendingPostTypeTop returns the top posts of a trend
+	TrendingPostTypeTop TrendingPostType = "top"
+	// TrendingPostTypeRecent returns the most recent posts of a trend
+	TrendingPostTypeRecent TrendingPostType = "recent"
+)
+
+// TrendingPostsOptions represents options for GetTrendingTopicPosts
+type TrendingPostsOptions struct {
+	PostType TrendingPostType `json:"trending_post_type,omitempty"`
+	Limit    int              `json:"limit,omitempty"`
+	Before   string           `json:"before,omitempty"`
+	After    string           `json:"after,omitempty"`
+	// Fields lists the post fields to request. Empty requests TrendingPostFields.
+	// The endpoint rejects reply, owner, children and insights fields.
+	Fields []string `json:"fields,omitempty"`
+}
+
+// OEmbedTheme is the display mode of an embedded post or profile
+type OEmbedTheme string
+
+const (
+	// OEmbedThemeLight always renders the embed in light mode (the API default)
+	OEmbedThemeLight OEmbedTheme = "light"
+	// OEmbedThemeDark always renders the embed in dark mode
+	OEmbedThemeDark OEmbedTheme = "dark"
+	// OEmbedThemeAuto follows the viewer's appearance setting
+	OEmbedThemeAuto OEmbedTheme = "auto"
+)
+
+// OEmbedOptions represents options for GetOEmbed
+type OEmbedOptions struct {
+	MaxWidth int         `json:"maxwidth,omitempty"` // 320 to 658 pixels; zero leaves it to the API
+	Theme    OEmbedTheme `json:"theme,omitempty"`
+}
+
+// OEmbedResponse is the embed code and metadata of a Threads post or profile.
+type OEmbedResponse struct {
+	HTML         string `json:"html"`
+	ProviderName string `json:"provider_name"`
+	ProviderURL  string `json:"provider_url"`
+	Type         string `json:"type"`
+	Version      string `json:"version"`
+	Width        int    `json:"width"`
+}
 
 // PublishingLimits represents current API quota usage and limits for various operations.
 // This helps track how many posts, replies, and other actions you can still perform
