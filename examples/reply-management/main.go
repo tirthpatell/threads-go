@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/tirthpatell/threads-go"
@@ -23,16 +24,13 @@ func main() {
 	fmt.Println()
 
 	// Create client from environment variables
-	client, err := threads.NewClientFromEnv()
+	config, err := threads.NewConfigFromEnv()
 	if err != nil {
-		log.Fatalf(" Failed to create client: %v\nMake sure to set THREADS_CLIENT_ID, THREADS_CLIENT_SECRET, and THREADS_REDIRECT_URI", err)
+		log.Fatalf("Failed to read configuration: %v", err)
 	}
-
-	// Check if we're authenticated
-	if !client.IsAuthenticated() {
-		fmt.Println(" Client is not authenticated")
-		fmt.Println(" Run the authentication example first to get a token")
-		return
+	client, err := threads.NewClientWithToken(os.Getenv("THREADS_ACCESS_TOKEN"), config)
+	if err != nil {
+		log.Fatalf("Failed to create client: %v\nSet THREADS_ACCESS_TOKEN; the authentication example prints a token", err)
 	}
 
 	fmt.Println(" Client authenticated and ready")
@@ -183,11 +181,7 @@ func createReplies(client *threads.Client, postID string) []*threads.Post {
 	} else {
 		fmt.Println(" Reply 3 created successfully!")
 		fmt.Printf("   Reply ID: %s\n", reply3.ID)
-		fmt.Printf("   Text: %s\n", reply3.Text[:100])
-		if len(reply3.Text) > 100 {
-			fmt.Print("...")
-		}
-		fmt.Println()
+		fmt.Printf("   Text: %.100s...\n", reply3.Text)
 		replies = append(replies, reply3)
 	}
 

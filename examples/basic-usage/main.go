@@ -127,18 +127,18 @@ post, err := client.CreateTextPost(ctx, &threads.TextPostContent{
 
 	fmt.Printf(`
 if err != nil {
+    var rateLimitErr *threads.RateLimitError
+    var validationErr *threads.ValidationError
     switch {
     case threads.IsAuthenticationError(err):
         log.Println("Authentication failed - check your credentials")
-        
-    case threads.IsRateLimitError(err):
-        rateLimitErr := err.(*threads.RateLimitError)
+
+    case errors.As(err, &rateLimitErr):
         log.Printf("Rate limited. Retry after: %%v", rateLimitErr.RetryAfter)
-        
-    case threads.IsValidationError(err):
-        validationErr := err.(*threads.ValidationError)
-        log.Printf("Validation error in field '%%s': %%s", validationErr.Field, err.Error())
-        
+
+    case errors.As(err, &validationErr):
+        log.Printf("Validation error in field '%%s': %%v", validationErr.Field, err)
+
     default:
         log.Printf("Unexpected error: %%v", err)
     }

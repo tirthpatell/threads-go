@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Coverage](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/tirthpatell/2c608589294aed9aa900256daeec0fd4/raw/coverage.json)](https://github.com/tirthpatell/threads-go/actions)
 
-Unofficial, production-ready Go client for the [Threads API](https://developers.facebook.com/docs/threads) with complete endpoint coverage, OAuth 2.0 authentication, rate limiting, and comprehensive error handling. Not affiliated with or endorsed by Meta.
+Unofficial, production-ready Go client for the [Threads API](https://developers.facebook.com/documentation/threads) with complete endpoint coverage, OAuth 2.0 authentication, rate limiting, and comprehensive error handling. Not affiliated with or endorsed by Meta.
 
-Requires Go 1.21+. Tested on Go 1.21-1.24.
+Requires Go 1.21+. Tested on Go 1.21 to 1.27.
 
 ## Features
 
@@ -36,7 +36,7 @@ go get github.com/tirthpatell/threads-go
 client, err := threads.NewClientWithToken("your-access-token", &threads.Config{
     ClientID:     "your-client-id",
     ClientSecret: "your-client-secret",
-    RedirectURI:  "your-redirect-uri",
+    RedirectURI:  "https://yourapp.com/callback",
 })
 
 // Create a post
@@ -50,8 +50,8 @@ post, err := client.CreateTextPost(context.Background(), &threads.TextPostConten
 ```go
 config := &threads.Config{
     ClientID:     "your-client-id",
-    ClientSecret: "your-client-secret", 
-    RedirectURI:  "your-redirect-uri",
+    ClientSecret: "your-client-secret",
+    RedirectURI:  "https://yourapp.com/callback",
     Scopes:       []string{"threads_basic", "threads_content_publish"},
 }
 
@@ -75,6 +75,8 @@ err = client.ExchangeCodeForToken(ctx, "auth-code-from-callback", state, receive
 err = client.GetLongLivedToken(ctx) // Convert to long-lived token
 ```
 
+The first token lasts one hour, a long-lived one 60 days. The client refreshes a long-lived token on its own when a request finds it within an hour of expiring. An expired token cannot be refreshed, so call `RefreshToken` yourself (at most once a day) if your app can stay idle that long, and set `Config.TokenStorage` to keep the token across restarts.
+
 ### App Access Tokens
 
 For APIs that require app-level auth instead of user tokens. `GetTrendingTopics` and `GetTrendingTopicPosts` already use the app token on their own.
@@ -92,12 +94,21 @@ shorthand := client.GetAppAccessTokenShorthand() // "TH|<APP_ID>|<APP_SECRET>"
 ```bash
 export THREADS_CLIENT_ID="your-client-id"
 export THREADS_CLIENT_SECRET="your-client-secret"
-export THREADS_REDIRECT_URI="your-redirect-uri"
-export THREADS_ACCESS_TOKEN="your-access-token"  # optional
+export THREADS_REDIRECT_URI="https://yourapp.com/callback"
 ```
 
 ```go
-client, err := threads.NewClientFromEnv()
+client, err := threads.NewClientFromEnv() // no token yet: run the OAuth flow
+```
+
+Or with a token from a variable of your own:
+
+```go
+config, err := threads.NewConfigFromEnv()
+if err != nil {
+    log.Fatal(err)
+}
+client, err := threads.NewClientWithToken(os.Getenv("THREADS_ACCESS_TOKEN"), config)
 ```
 
 ## Available Scopes
@@ -107,9 +118,12 @@ client, err := threads.NewClientFromEnv()
 - `threads_manage_insights` - Access analytics data
 - `threads_manage_replies` - Manage replies and conversations
 - `threads_read_replies` - Read replies to posts
+- `threads_manage_mentions` - Read posts that mention the user
 - `threads_keyword_search` - Search functionality
 - `threads_delete` - Delete posts
 - `threads_location_tagging` - Location services
+- `threads_profile_discovery` - Public profiles and their posts
+- `threads_share_to_instagram` - Share posts to Instagram Stories
 
 ## API Usage
 
@@ -156,6 +170,12 @@ reply, err := client.ReplyToPost(ctx, threads.PostID("123"), &threads.PostConten
     Text: "Great post!",
 })
 
+// Reply with media
+reply, err = client.CreateImagePost(ctx, &threads.ImagePostContent{
+    ImageURL: "https://example.com/image.jpg",
+    ReplyTo:  "123",
+})
+
 // Get replies
 replies, err := client.GetReplies(ctx, threads.PostID("123"), &threads.RepliesOptions{Limit: 50})
 
@@ -167,11 +187,25 @@ err = client.HideReply(ctx, threads.PostID("456"))
 
 ```go
 // Post insights
-insights, err := client.GetPostInsights(ctx, threads.PostID("123"), []string{"views", "likes"})
+postInsights, err := client.GetPostInsights(ctx, threads.PostID("123"), []string{"views", "likes"})
 
-// Account insights  
-insights, err := client.GetAccountInsights(ctx, threads.UserID("456"), []string{"views"}, "lifetime")
+// Account insights. Without Since and Until, Meta reports yesterday and today
+since := time.Now().AddDate(0, 0, -30)
+until := time.Now()
+accountInsights, err := client.GetAccountInsightsWithOptions(ctx, threads.UserID("456"), &threads.AccountInsightsOptions{
+    Metrics: []threads.AccountInsightMetric{threads.AccountInsightViews, threads.AccountInsightLikes},
+    Since:   &since,
+    Until:   &until,
+})
+
+// Followers by country, city, age or gender (needs at least 100 followers)
+demographics, err := client.GetAccountInsightsWithOptions(ctx, threads.UserID("456"), &threads.AccountInsightsOptions{
+    Metrics:   []threads.AccountInsightMetric{threads.AccountInsightFollowerDemographics},
+    Breakdown: string(threads.BreakdownCountry),
+})
 ```
+
+Post insights have their numbers in `Values`. For account insights it depends on the metric: `Values` for a series such as `views`, `TotalValue.Value` for totals such as `likes`, `LinkTotalValues` for `clicks`, and `TotalValue.Breakdowns` for `follower_demographics`.
 
 ### Search & Locations
 
@@ -186,7 +220,7 @@ imageResults, err := client.KeywordSearch(ctx, "nature", &threads.SearchOptions{
 })
 
 // Search posts by topic tag
-tagResults, err := client.KeywordSearch(ctx, "#technology", &threads.SearchOptions{
+tagResults, err := client.KeywordSearch(ctx, "technology", &threads.SearchOptions{
     SearchMode: threads.SearchModeTag,
     Limit: 25,
 })
@@ -234,7 +268,7 @@ gifPost, err := client.CreateTextPost(ctx, &threads.TextPostContent{
 })
 ```
 
-> Note: Tenor support is deprecated and will be sunset on March 31, 2026. Use GIPHY instead.
+> Threads dropped Tenor on March 31, 2026; GIPHY is the only provider.
 
 ### Ghost Posts
 
@@ -262,6 +296,16 @@ post, err := client.CreateImagePost(ctx, &threads.ImagePostContent{
 
 > For carousels, set `IsMadeWithAI` on `CarouselPostContent` (the parent), not on individual items.
 
+### Share to Instagram Stories
+
+```go
+post, err := client.CreateTextPost(ctx, &threads.TextPostContent{
+    Text:             "Also on my Story!",
+    ShareToInstagram: true, // needs the threads_share_to_instagram scope and a linked account
+})
+fmt.Println(post.ShareToInstagramStatus) // "SUCCESS", "FAILED" or empty if unknown
+```
+
 ### Reply Approvals
 
 ```go
@@ -270,18 +314,20 @@ err = client.ApprovePendingReply(ctx, threads.PostID("reply-id"))
 err = client.IgnorePendingReply(ctx, threads.PostID("reply-id"))
 ```
 
-### Container Builder
+### Containers
 
-For advanced post creation, use the fluent `ContainerBuilder`:
+Threads publishes in two steps: create a container, then publish it. The `Create*Post` methods do both. To do them apart, for example to prepare a post and publish it later (within 24 hours), build the container yourself:
 
 ```go
 builder := threads.NewContainerBuilder().
     SetMediaType("TEXT").
     SetText("Hello from the builder!").
     SetReplyControl(threads.ReplyControlFollowersOnly).
-    SetTopicTag("golang").
-    SetLocationID("location-id")
-params := builder.Build()
+    SetTopicTag("golang")
+
+containerID, err := client.CreateContainer(ctx, builder.Build())
+// ...
+post, err := client.PublishContainer(ctx, containerID)
 ```
 
 ### Pagination & Iterators
@@ -316,11 +362,12 @@ searchIterator := threads.NewSearchIterator(client, "golang", "keyword", &thread
     Limit: 25,
 })
 
-// Collect all results at once
-allPosts, err := iterator.Collect(ctx)
+// Or collect all remaining results at once
+allReplies, err := replyIterator.Collect(ctx)
+allResults, err := searchIterator.Collect(ctx)
 ```
 
-To fetch fewer fields per post, set `PostsOptions.Fields`, for example `[]string{"id", "permalink", "timestamp"}`. An empty list requests the default set. `GetUserPostsWithOptions`, `GetUserMentions`, `GetPublicProfilePosts` and `GetUserReplies` accept it.
+To fetch fewer fields per post, set `PostsOptions.Fields`, for example `[]string{"id", "permalink", "timestamp"}`. An empty list requests the default set. `GetUserPostsWithOptions`, `GetUserMentions`, `GetPublicProfilePosts` and `GetUserReplies` accept it. `SearchOptions`, `RepliesOptions` and `PendingRepliesOptions` have the same `Fields`.
 
 ## Configuration
 
@@ -331,7 +378,6 @@ config := &threads.Config{
     RedirectURI:  "https://yourapp.com/callback",
     Scopes:       []string{"threads_basic", "threads_content_publish"},
     HTTPTimeout:  30 * time.Second,
-    Debug:        false,
 }
 ```
 
@@ -344,37 +390,65 @@ config.HTTPClient = &http.Client{
 }
 ```
 
-Two optional settings shorten the time a post takes. Both are off by default.
+Optional settings for publishing:
 
 ```go
 config.ContainerPollInterval = 250 * time.Millisecond // default: 1 second
+config.ContainerPollTimeout = 5 * time.Minute         // default: 30 seconds
 config.SkipPostFetch = true                           // default: false
 ```
 
-Before publishing, the `Create*Post` methods check the new container's status until it is ready, once a second for about 30 seconds. Image and text containers are often ready in less than a second, so a shorter `ContainerPollInterval` (between 100 ms and 1 second) publishes those posts sooner, at the cost of a few more status requests. After publishing, the methods fetch the new post with `GetPost` and return it; with `SkipPostFetch` they return a `Post` holding only the ID and skip that request.
+Before publishing, the client checks the new container's status until it is ready, once a second for about 30 seconds. Long videos take more time than that: raise `ContainerPollTimeout`, which also allows intervals up to a minute. Image and text containers are often ready in less than a second, so a shorter `ContainerPollInterval` (between 100 ms and 1 second) publishes those posts sooner, at the cost of a few more status requests. After publishing, the methods fetch the new post with `GetPost` and return it; with `SkipPostFetch` they skip that request and return a `Post` with only the ID (and `ShareToInstagramStatus`).
 
-For advanced configuration including retry logic, custom logging, and token storage, see the [GoDoc documentation](https://pkg.go.dev/github.com/tirthpatell/threads-go).
+Failed requests are retried 3 times. `config.RetryConfig = &threads.RetryConfig{}` turns that off.
+
+For custom logging and token storage, see the [GoDoc documentation](https://pkg.go.dev/github.com/tirthpatell/threads-go).
 
 ## Error Handling
 
-The client provides typed errors for different scenarios:
+Errors can be wrapped, so match them with `errors.As` or the `Is...` helpers, not with a type assertion:
 
 ```go
+var (
+    fetchErr     *threads.PostFetchError
+    publishErr   *threads.PublishError
+    rateLimitErr *threads.RateLimitError
+    validErr     *threads.ValidationError
+)
 switch {
+case errors.As(err, &fetchErr):
+    // The post is live, only reading it back failed: do not publish it again
+    log.Printf("published as %s", fetchErr.PostID)
+case errors.As(err, &publishErr):
+    // Publishing failed or was interrupted. Try again with the same container:
+    // if the post is live after all, this returns it instead of posting twice.
+    // (If errors.As finds a RateLimitError too, wait for its RetryAfter first.)
+    post, err = client.PublishContainer(newCtx, threads.ContainerID(publishErr.ContainerID))
 case threads.IsAuthenticationError(err):
     // Handle authentication issues
-case threads.IsRateLimitError(err):
-    rateLimitErr := err.(*threads.RateLimitError)
-    time.Sleep(rateLimitErr.RetryAfter)
-case threads.IsValidationError(err):
-    validationErr := err.(*threads.ValidationError)
-    log.Printf("Invalid %s: %s", validationErr.Field, err.Error())
+case errors.As(err, &rateLimitErr):
+    // RetryAfter is 0 when the API does not say how long to wait
+    log.Printf("rate limited, retry after %s", rateLimitErr.RetryAfter)
+case errors.As(err, &validErr):
+    log.Printf("invalid %s: %v", validErr.Field, err)
 case threads.IsTransientError(err):
     // Safe to retry — transient API error
 }
 ```
 
-Error types: `AuthenticationError`, `RateLimitError`, `ValidationError`, `NetworkError`, `APIError`, `ContainerError`. A `ContainerError` means Threads failed to process a media container or let it expire, so publishing it again cannot succeed.
+| Error | Meaning |
+| --- | --- |
+| `AuthenticationError` | Missing, invalid or expired token, or a missing permission |
+| `RateLimitError` | HTTP 429, or one of Meta's throttling codes (4, 17, 32, 613) |
+| `ValidationError` | Input refused by the client or the API |
+| `NetworkError` | No complete response; `Temporary` says whether a retry can help |
+| `APIError` | Any other error response |
+| `ContainerError` | Threads failed to process a container or let it expire; publishing it again cannot succeed |
+| `ContainerTimeoutError` | A container was not ready in time; check it with `GetContainerStatus` and publish it with `PublishContainer` |
+| `PublishError` | Publishing a container failed or was interrupted; wraps the reason. To try again, call `PublishContainer` with its `ContainerID` |
+| `PostFetchError` | A post was published but could not be read back; `PostID` has its ID |
+
+If Meta sends an explanation for the end user, it is in `UserTitle` and `UserMessage`.
 
 ## Testing
 
@@ -388,9 +462,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 ## Official Documentation
 
-- [Meta Threads API Documentation](https://developers.facebook.com/docs/threads)
-- [Threads API Reference](https://developers.facebook.com/docs/threads/reference)
-- [Authentication Guide](https://developers.facebook.com/docs/threads/getting-started)
+- [Meta Threads API Documentation](https://developers.facebook.com/documentation/threads)
+- [Threads API Reference](https://developers.facebook.com/documentation/threads/reference)
+- [Authentication Guide](https://developers.facebook.com/documentation/threads/get-started/get-access-tokens-and-permissions)
+- [Changelog](https://developers.facebook.com/documentation/threads/changelog)
 
 ## License
 

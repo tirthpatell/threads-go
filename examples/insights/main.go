@@ -12,6 +12,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/tirthpatell/threads-go"
@@ -23,16 +25,13 @@ func main() {
 	fmt.Println()
 
 	// Create client from environment variables
-	client, err := threads.NewClientFromEnv()
+	config, err := threads.NewConfigFromEnv()
 	if err != nil {
-		log.Fatalf(" Failed to create client: %v\nMake sure to set THREADS_CLIENT_ID, THREADS_CLIENT_SECRET, and THREADS_REDIRECT_URI", err)
+		log.Fatalf("Failed to read configuration: %v", err)
 	}
-
-	// Check if we're authenticated
-	if !client.IsAuthenticated() {
-		fmt.Println(" Client is not authenticated")
-		fmt.Println(" Run the authentication example first to get a token")
-		return
+	client, err := threads.NewClientWithToken(os.Getenv("THREADS_ACCESS_TOKEN"), config)
+	if err != nil {
+		log.Fatalf("Failed to create client: %v\nSet THREADS_ACCESS_TOKEN; the authentication example prints a token", err)
 	}
 
 	fmt.Println(" Client authenticated and ready")
@@ -341,6 +340,9 @@ func demonstrateAdvancedAccountInsights(client *threads.Client, userID string) {
 		if insight.TotalValue != nil {
 			fmt.Printf("      Total: %d\n", insight.TotalValue.Value)
 		}
+		for _, link := range insight.LinkTotalValues { // clicks
+			fmt.Printf("      %s: %d\n", link.LinkURL, link.Value)
+		}
 
 		if len(insight.Values) > 0 {
 			fmt.Printf("      Daily breakdown:\n")
@@ -386,13 +388,16 @@ func demonstrateFollowerDemographics(client *threads.Client, userID string) {
 		for _, insight := range insights.Data {
 			fmt.Printf("    %s breakdown:\n", insight.Name)
 
-			if len(insight.Values) > 0 {
-				for j, value := range insight.Values {
-					if j >= 10 { // Show only top 10
-						fmt.Printf("      ... and %d more entries\n", len(insight.Values)-10)
+			if insight.TotalValue == nil {
+				continue
+			}
+			for _, group := range insight.TotalValue.Breakdowns {
+				for j, result := range group.Results {
+					if j >= 10 { // Show only the first 10
+						fmt.Printf("      ... and %d more entries\n", len(group.Results)-10)
 						break
 					}
-					fmt.Printf("      %s: %d\n", value.EndTime, value.Value)
+					fmt.Printf("      %s: %d\n", strings.Join(result.DimensionValues, ", "), result.Value)
 				}
 			}
 		}

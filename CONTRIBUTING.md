@@ -4,9 +4,9 @@ Thank you for contributing! This guide helps you get started with development.
 
 ## Prerequisites
 
-- Go 1.21 or later (tested on 1.21-1.24)
+- Go 1.21 or later (tested on 1.21 to 1.27)
 - Git
-- Threads API credentials (for testing)
+- Threads API credentials, only to run the examples (the tests need none)
 
 ## Development Setup
 
@@ -15,18 +15,9 @@ Thank you for contributing! This guide helps you get started with development.
 git clone https://github.com/tirthpatell/threads-go.git
 cd threads-go
 
-# Install dependencies
-go mod download
-
-# Set up environment
-export THREADS_CLIENT_ID="your-client-id"
-export THREADS_CLIENT_SECRET="your-client-secret"
-export THREADS_REDIRECT_URI="your-redirect-uri"
-export THREADS_ACCESS_TOKEN="your-token"
-
-# Run tests
-go test -short ./...
-go test -short -race ./...
+# Run tests (the library has no dependencies to install)
+go vet ./...
+go test -race ./...
 ```
 
 ## Code Guidelines
@@ -102,7 +93,6 @@ docs(readme): update authentication examples
 ## Getting Help
 
 - **Issues**: Bug reports and feature requests
-- **Discussions**: Questions and general discussion
 
 When reporting bugs, include:
 - Go version and OS
@@ -111,4 +101,4 @@ When reporting bugs, include:
 
 ## Recognition
 
-Contributors are recognized in CHANGELOG.md and release notes for significant contributions.
+Contributors are recognized in the [release notes](https://github.com/tirthpatell/threads-go/releases).
