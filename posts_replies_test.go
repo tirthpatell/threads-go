@@ -29,6 +29,8 @@ func TestCreateReply_Success(t *testing.T) {
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_post"):
 			w.WriteHeader(200)
 			_, _ = w.Write([]byte(`{"id":"reply_post","text":"My reply","media_type":"TEXT"}`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_container"):
+			_, _ = w.Write([]byte(`{"id":"reply_container","status":"FINISHED"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -137,6 +139,8 @@ func TestCreateReply_DefaultMediaType(t *testing.T) {
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_post"):
 			w.WriteHeader(200)
 			_, _ = w.Write([]byte(`{"id":"reply_post","text":"reply","media_type":"TEXT"}`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_container"):
+			_, _ = w.Write([]byte(`{"id":"reply_container","status":"FINISHED"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -171,14 +175,12 @@ func TestCreateReply_ContextCancelled(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(handler))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel before the reply delay
+	cancel()
 
 	_, err := client.CreateReply(ctx, &PostContent{
 		Text:    "My reply",
 		ReplyTo: "parent_post_123",
 	})
-	// CreateReply creates container, then waits ReplyPublishDelay.
-	// If context is already cancelled, it should fail during the POST or the select.
 	if err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
@@ -203,6 +205,8 @@ func TestReplyToPost_Success(t *testing.T) {
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_post"):
 			w.WriteHeader(200)
 			_, _ = w.Write([]byte(`{"id":"reply_post","text":"reply text","media_type":"TEXT"}`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_container"):
+			_, _ = w.Write([]byte(`{"id":"reply_container","status":"FINISHED"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -255,6 +259,8 @@ func TestCreateReply_PublishError(t *testing.T) {
 		case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/12345/threads"):
 			w.WriteHeader(200)
 			_, _ = w.Write([]byte(`{"id":"reply_container"}`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/reply_container"):
+			_, _ = w.Write([]byte(`{"id":"reply_container","status":"FINISHED"}`))
 		default:
 			http.NotFound(w, r)
 		}

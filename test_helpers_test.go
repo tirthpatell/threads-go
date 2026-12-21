@@ -3,9 +3,77 @@ package threads
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 )
+
+// fastRetries keeps the default number of retries without their waits.
+func fastRetries() *RetryConfig {
+	return &RetryConfig{MaxRetries: 3, InitialDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond, BackoffFactor: 2}
+}
+
+// apiResponse is one canned answer of a fakeAPI.
+type apiResponse struct {
+	status int
+	body   string
+}
+
+// fakeAPI answers by "METHOD /path" and records the requests in order. The
+// last answer of a route repeats; an unknown route answers 404.
+type fakeAPI struct {
+	mu     sync.Mutex
+	routes map[string][]apiResponse
+	calls  []string
+	forms  []url.Values
+}
+
+func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	key := r.Method + " " + r.URL.Path
+
+	f.mu.Lock()
+	f.calls = append(f.calls, key)
+	f.forms = append(f.forms, r.Form)
+	answer := apiResponse{404, `{"error":{"message":"no such route","code":100}}`}
+	if answers := f.routes[key]; len(answers) > 0 {
+		answer = answers[0]
+		if len(answers) > 1 {
+			f.routes[key] = answers[1:]
+		}
+	}
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(answer.status)
+	_, _ = w.Write([]byte(answer.body))
+}
+
+// count returns how many requests a route got.
+func (f *fakeAPI) count(route string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, call := range f.calls {
+		if call == route {
+			n++
+		}
+	}
+	return n
+}
+
+// form returns the parameters of the first request to a route.
+func (f *fakeAPI) form(route string) url.Values {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, call := range f.calls {
+		if call == route {
+			return f.forms[i]
+		}
+	}
+	return nil
+}
 
 // testClient creates a *Client whose HTTP requests go to the given handler.
 func testClient(t *testing.T, handler http.Handler) *Client {
@@ -19,6 +87,7 @@ func testClient(t *testing.T, handler http.Handler) *Client {
 		RedirectURI:  "https://example.com/callback",
 	}
 	config.SetDefaults()
+	config.RetryConfig = fastRetries()
 	config.BaseURL = server.URL
 
 	client, err := NewClient(config)
@@ -96,6 +165,7 @@ func testClientConfig(t *testing.T, handler http.Handler) *Config {
 		RedirectURI:  "https://example.com/callback",
 	}
 	config.SetDefaults()
+	config.RetryConfig = fastRetries()
 	config.BaseURL = server.URL
 	return config
 }
@@ -148,6 +218,7 @@ func testClientNoAuth(t *testing.T, handler http.Handler) *Client {
 		RedirectURI:  "https://example.com/callback",
 	}
 	config.SetDefaults()
+	config.RetryConfig = fastRetries()
 	config.BaseURL = server.URL
 
 	client, err := NewClient(config)

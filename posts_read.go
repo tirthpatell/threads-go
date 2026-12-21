@@ -8,42 +8,18 @@ import (
 
 // GetPost retrieves a specific post by ID with all available fields
 func (c *Client) GetPost(ctx context.Context, postID PostID) (*Post, error) {
+	return c.getPostFields(ctx, postID, PostExtendedFields)
+}
+
+func (c *Client) getPostFields(ctx context.Context, postID PostID, fields string) (*Post, error) {
 	if !postID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyPostID, "Cannot retrieve post without ID", "post_id")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with extended fields for comprehensive data
-	params := url.Values{
-		"fields": {PostExtendedFields},
-	}
-
-	// Make API call to get post
-	path := fmt.Sprintf("/%s", postID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	// Handle specific error cases for non-existent posts
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "Post not found", fmt.Sprintf("Post with ID %s does not exist or is not accessible", postID.String()), "post_id")
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
 	var post Post
-	if err := safeJSONUnmarshal(resp.Body, &post, "post response", resp.RequestID); err != nil {
+	if err := c.getJSON(ctx, "/"+postID.String(), url.Values{"fields": {fields}}, &post, "post response"); err != nil {
 		return nil, err
 	}
-
 	return &post, nil
 }
 
@@ -66,70 +42,7 @@ func (c *Client) GetUserPostsWithOptions(ctx context.Context, userID UserID, opt
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve posts without user ID", "user_id")
 	}
-
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Validate options
-	validator := NewValidator()
-	if err := validator.ValidatePostsOptions(opts); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with enhanced fields from API documentation
-	params := url.Values{
-		"fields": {opts.fields(PostExtendedFields)},
-	}
-
-	// Add pagination and filtering options if provided
-	if opts != nil {
-		if opts.Limit > 0 {
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
-		if opts.Since > 0 {
-			params.Set("since", fmt.Sprintf("%d", opts.Since))
-		}
-		if opts.Until > 0 {
-			params.Set("until", fmt.Sprintf("%d", opts.Until))
-		}
-	}
-
-	// Make API call to get user posts
-	path := fmt.Sprintf("/%s/threads", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	// Handle specific error cases for non-existent users
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	// Handle permission errors
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access posts for user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var postsResp PostsResponse
-	if err := safeJSONUnmarshal(resp.Body, &postsResp, "posts response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &postsResp, nil
+	return c.listPosts(ctx, fmt.Sprintf("/%s/threads", userID), url.Values{}, opts, PostExtendedFields, "posts response")
 }
 
 // GetUserMentions retrieves posts where the user is mentioned
@@ -137,69 +50,27 @@ func (c *Client) GetUserMentions(ctx context.Context, userID UserID, opts *Posts
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve mentions without user ID", "user_id")
 	}
+	return c.listPosts(ctx, fmt.Sprintf("/%s/mentions", userID), url.Values{}, opts, PostExtendedFields, "mentions response")
+}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
+// listPosts retrieves one page of posts. params holds what the endpoint needs
+// besides opts; defaultFields is requested when opts names no fields.
+func (c *Client) listPosts(ctx context.Context, path string, params url.Values, opts *PostsOptions, defaultFields, what string) (*PostsResponse, error) {
+	if err := NewValidator().ValidatePostsOptions(opts); err != nil {
 		return nil, err
 	}
 
-	// Validate options
-	validator := NewValidator()
-	if err := validator.ValidatePostsOptions(opts); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters
-	params := url.Values{
-		"fields": {opts.fields(PostExtendedFields)},
-	}
-
-	// Add pagination and filtering options if provided
+	params.Set("fields", opts.fields(defaultFields))
 	if opts != nil {
-		if opts.Limit > 0 {
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
-		if opts.Since > 0 {
-			params.Set("since", fmt.Sprintf("%d", opts.Since))
-		}
-		if opts.Until > 0 {
-			params.Set("until", fmt.Sprintf("%d", opts.Until))
-		}
+		setPaging(params, opts.Limit, opts.Before, opts.After)
+		setTimeRange(params, opts.Since, opts.Until)
 	}
 
-	// Make API call to get user mentions
-	path := fmt.Sprintf("/%s/mentions", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var posts PostsResponse
+	if err := c.getJSON(ctx, path, params, &posts, what); err != nil {
 		return nil, err
 	}
-
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access mentions for user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var postsResp PostsResponse
-	if err := safeJSONUnmarshal(resp.Body, &postsResp, "mentions response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &postsResp, nil
+	return &posts, nil
 }
 
 // GetPublishingLimits retrieves the current API quota usage for the user
@@ -215,99 +86,30 @@ func (c *Client) GetPublishingLimits(ctx context.Context) (*PublishingLimits, er
 		return nil, NewAuthenticationError(401, "Invalid user ID", "Token contains an invalid user ID")
 	}
 
-	// Build query parameters
-	params := url.Values{
-		"fields": {PublishingLimitFields},
-	}
-
-	// Make API call
-	path := fmt.Sprintf("/%s/threads_publishing_limit", userID)
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var limitsResp struct {
+	var limits struct {
 		Data []PublishingLimits `json:"data"`
 	}
-
-	if err := safeJSONUnmarshal(resp.Body, &limitsResp, "publishing limits response", resp.RequestID); err != nil {
+	path := fmt.Sprintf("/%s/threads_publishing_limit", userID)
+	if err := c.getJSON(ctx, path, url.Values{"fields": {PublishingLimitFields}}, &limits, "publishing limits response"); err != nil {
 		return nil, err
 	}
 
-	if len(limitsResp.Data) == 0 {
-		return nil, NewAPIError(resp.StatusCode, "No publishing limits data returned", "API response missing data", resp.RequestID)
+	if len(limits.Data) == 0 {
+		return nil, NewAPIError(200, "No publishing limits data returned", "API response missing data", "")
 	}
-
-	return &limitsResp.Data[0], nil
+	return &limits.Data[0], nil
 }
 
 // GetUserGhostPosts retrieves ghost posts from a specific user.
-// Ghost posts are text-only posts that expire after 24 hours.
+// Ghost posts are text-only posts that are archived after 24 hours.
 func (c *Client) GetUserGhostPosts(ctx context.Context, userID UserID, opts *PaginationOptions) (*PostsResponse, error) {
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve ghost posts without user ID", "user_id")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Validate pagination options
-	validator := NewValidator()
-	if err := validator.ValidatePaginationOptions(opts); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with ghost post fields
-	params := url.Values{
-		"fields": {GhostPostFields},
-	}
-
-	// Add pagination options if provided
+	var postsOpts *PostsOptions
 	if opts != nil {
-		if opts.Limit > 0 {
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
+		postsOpts = &PostsOptions{Limit: opts.Limit, Before: opts.Before, After: opts.After}
 	}
-
-	// Make API call to get ghost posts
-	path := fmt.Sprintf("/%s/ghost_posts", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access ghost posts for user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var postsResp PostsResponse
-	if err := safeJSONUnmarshal(resp.Body, &postsResp, "ghost posts response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &postsResp, nil
+	return c.listPosts(ctx, fmt.Sprintf("/%s/ghost_posts", userID), url.Values{}, postsOpts, GhostPostFields, "ghost posts response")
 }

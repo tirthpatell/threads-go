@@ -5,6 +5,14 @@ import (
 	"fmt"
 )
 
+// nextCursor returns the cursor of the following page, or "" on the last page.
+func (p Paging) nextCursor() string {
+	if p.Cursors != nil && p.Cursors.After != "" {
+		return p.Cursors.After
+	}
+	return p.After
+}
+
 // PostIterator provides an iterator for paginating through posts
 type PostIterator struct {
 	client     PostReader
@@ -40,6 +48,7 @@ func (p *PostIterator) Next(ctx context.Context) (*PostsResponse, error) {
 	opts := *p.options
 	if p.nextCursor != "" {
 		opts.After = p.nextCursor
+		opts.Before = "" // The API refuses both
 	}
 
 	// Fetch posts
@@ -49,14 +58,9 @@ func (p *PostIterator) Next(ctx context.Context) (*PostsResponse, error) {
 	}
 
 	// Update cursor for next iteration
-	if response.Paging.Cursors != nil && response.Paging.Cursors.After != "" {
-		p.nextCursor = response.Paging.Cursors.After
-	} else if response.Paging.After != "" {
-		p.nextCursor = response.Paging.After
-	} else {
-		// No more pages
-		p.done = true
-	}
+	next := response.Paging.nextCursor()
+	p.done = next == "" || next == opts.After
+	p.nextCursor = next
 
 	// Mark as done if no posts returned
 	if len(response.Data) == 0 {
@@ -77,14 +81,16 @@ func (p *PostIterator) Reset() {
 	p.done = false
 }
 
-// Collect fetches all remaining pages and returns them as a single slice
+// Collect fetches all remaining pages and returns them as a single slice. If a
+// page fails, it returns the ones before it along with the error; calling it
+// again continues from the failed page.
 func (p *PostIterator) Collect(ctx context.Context) ([]Post, error) {
 	var allPosts []Post
 
 	for p.HasNext() {
 		response, err := p.Next(ctx)
 		if err != nil {
-			return nil, err
+			return allPosts, err
 		}
 
 		if response != nil {
@@ -130,6 +136,7 @@ func (r *ReplyIterator) Next(ctx context.Context) (*RepliesResponse, error) {
 	opts := *r.options
 	if r.nextCursor != "" {
 		opts.After = r.nextCursor
+		opts.Before = "" // The API refuses both
 	}
 
 	// Fetch replies
@@ -139,14 +146,9 @@ func (r *ReplyIterator) Next(ctx context.Context) (*RepliesResponse, error) {
 	}
 
 	// Update cursor for next iteration
-	if response.Paging.Cursors != nil && response.Paging.Cursors.After != "" {
-		r.nextCursor = response.Paging.Cursors.After
-	} else if response.Paging.After != "" {
-		r.nextCursor = response.Paging.After
-	} else {
-		// No more pages
-		r.done = true
-	}
+	next := response.Paging.nextCursor()
+	r.done = next == "" || next == opts.After
+	r.nextCursor = next
 
 	// Mark as done if no replies returned
 	if len(response.Data) == 0 {
@@ -167,14 +169,16 @@ func (r *ReplyIterator) Reset() {
 	r.done = false
 }
 
-// Collect fetches all remaining pages and returns them as a single slice
+// Collect fetches all remaining pages and returns them as a single slice. If a
+// page fails, it returns the ones before it along with the error; calling it
+// again continues from the failed page.
 func (r *ReplyIterator) Collect(ctx context.Context) ([]Post, error) {
 	var allReplies []Post
 
 	for r.HasNext() {
 		response, err := r.Next(ctx)
 		if err != nil {
-			return nil, err
+			return allReplies, err
 		}
 
 		if response != nil {
@@ -222,6 +226,7 @@ func (s *SearchIterator) Next(ctx context.Context) (*PostsResponse, error) {
 	opts := *s.options
 	if s.nextCursor != "" {
 		opts.After = s.nextCursor
+		opts.Before = "" // The API refuses both
 	}
 
 	// Perform search based on type
@@ -243,14 +248,9 @@ func (s *SearchIterator) Next(ctx context.Context) (*PostsResponse, error) {
 	}
 
 	// Update cursor for next iteration
-	if response.Paging.Cursors != nil && response.Paging.Cursors.After != "" {
-		s.nextCursor = response.Paging.Cursors.After
-	} else if response.Paging.After != "" {
-		s.nextCursor = response.Paging.After
-	} else {
-		// No more pages
-		s.done = true
-	}
+	next := response.Paging.nextCursor()
+	s.done = next == "" || next == opts.After
+	s.nextCursor = next
 
 	// Mark as done if no results returned
 	if len(response.Data) == 0 {
@@ -271,14 +271,16 @@ func (s *SearchIterator) Reset() {
 	s.done = false
 }
 
-// Collect fetches all remaining pages and returns them as a single slice
+// Collect fetches all remaining pages and returns them as a single slice. If a
+// page fails, it returns the ones before it along with the error; calling it
+// again continues from the failed page.
 func (s *SearchIterator) Collect(ctx context.Context) ([]Post, error) {
 	var allPosts []Post
 
 	for s.HasNext() {
 		response, err := s.Next(ctx)
 		if err != nil {
-			return nil, err
+			return allPosts, err
 		}
 
 		if response != nil {

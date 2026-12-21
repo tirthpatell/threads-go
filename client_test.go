@@ -943,9 +943,10 @@ func TestContainerBuilderSetAllowlistedCountryCodes(t *testing.T) {
 	t.Run("with codes", func(t *testing.T) {
 		builder := NewContainerBuilder()
 		params := builder.SetAllowlistedCountryCodes([]string{"US", "CA", "GB"}).Build()
+		// One comma-separated value: of a repeated parameter the API reads only the last
 		codes := params["allowlisted_country_codes"]
-		if len(codes) != 3 {
-			t.Errorf("Expected 3 country codes, got %d", len(codes))
+		if len(codes) != 1 || codes[0] != "US,CA,GB" {
+			t.Errorf(`Expected ["US,CA,GB"], got %q`, codes)
 		}
 	})
 

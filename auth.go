@@ -102,7 +102,7 @@ func (c *Client) GetAuthURL(scopes []string) (authURL, state string, err error) 
 		"state":         {state},
 	}
 
-	authURL = fmt.Sprintf("https://www.threads.net/oauth/authorize?%s", params.Encode())
+	authURL = fmt.Sprintf("https://www.threads.com/oauth/authorize?%s", params.Encode())
 	return authURL, state, nil
 }
 
@@ -118,6 +118,8 @@ func (c *Client) GetAuthURL(scopes []string) (authURL, state string, err error) 
 //
 // The resulting token is automatically stored in the client and token storage.
 func (c *Client) ExchangeCodeForToken(ctx context.Context, code, expectedState, receivedState string) error {
+	// Threads appends "#_" to the redirect URL; it is not part of the code
+	code = strings.TrimSuffix(code, "#_")
 	if code == "" {
 		return NewValidationError(400, "Authorization code is required", "Code parameter cannot be empty", "code")
 	}
@@ -153,6 +155,9 @@ func (c *Client) ExchangeCodeForToken(ctx context.Context, code, expectedState, 
 	var tokenResp TokenResponse
 	if err := json.Unmarshal(resp.Body, &tokenResp); err != nil {
 		return NewAPIError(resp.StatusCode, "Failed to parse token response", err.Error(), "")
+	}
+	if tokenResp.AccessToken == "" {
+		return missingTokenError(resp)
 	}
 
 	// Create token info with expiration
@@ -196,11 +201,8 @@ func (c *Client) ExchangeCodeForToken(ctx context.Context, code, expectedState, 
 // This method requires an existing valid short-lived token in the client.
 // The long-lived token automatically replaces the short-lived token in storage.
 func (c *Client) GetLongLivedToken(ctx context.Context) error {
-	c.mu.RLock()
-	currentToken := c.accessToken
-	c.mu.RUnlock()
-
-	if currentToken == "" {
+	current := c.currentToken()
+	if current.AccessToken == "" {
 		return NewAuthenticationError(401, "No access token available", "Must exchange authorization code for token first")
 	}
 
@@ -208,84 +210,31 @@ func (c *Client) GetLongLivedToken(ctx context.Context) error {
 	params := url.Values{
 		"grant_type":    {"th_exchange_token"},
 		"client_secret": {st.config.ClientSecret},
-		"access_token":  {currentToken},
+		"access_token":  {current.AccessToken},
 	}
 
-	resp, err := c.httpClient.GETWithConfig(ctx, "/access_token", params, currentToken, st.http)
+	resp, err := c.httpClient.GETWithConfig(ctx, "/access_token", params, current.AccessToken, st.http)
 	if err != nil {
 		return tokenRequestError(ctx, "Failed to get long-lived token", err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return c.handleTokenError(resp.StatusCode, resp.Body)
-	}
-
-	var tokenResp LongLivedTokenResponse
-	if err := json.Unmarshal(resp.Body, &tokenResp); err != nil {
-		return NewAPIError(resp.StatusCode, "Failed to parse long-lived token response", err.Error(), "")
-	}
-
-	// Update token info with long-lived token
-	now := time.Now()
-	var expiresAt time.Time
-	if tokenResp.ExpiresIn > 0 {
-		expiresAt = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	} else {
-		// Fallback if API doesn't provide expires_in (shouldn't happen for long-lived tokens)
-		expiresAt = now.Add(60 * 24 * time.Hour) // 60 days default
-	}
-
-	// Create new token info with long-lived token
-	c.mu.RLock()
-	var userID string
-	if c.tokenInfo != nil {
-		userID = c.tokenInfo.UserID
-	}
-	c.mu.RUnlock()
-
-	tokenInfo := &TokenInfo{
-		AccessToken: tokenResp.AccessToken,
-		TokenType:   tokenResp.TokenType,
-		ExpiresAt:   expiresAt,
-		UserID:      userID,
-		CreatedAt:   now,
-	}
-
-	// Store the token using thread-safe method
-	if err := c.SetTokenInfo(tokenInfo); err != nil {
-		if logger := c.getConfig().Logger; logger != nil {
-			logger.Warn("Failed to store long-lived token", "error", err.Error())
-		}
-	}
-
-	// Log successful long-lived token conversion if logger is available
-	if logger := c.getConfig().Logger; logger != nil {
-		logger.Info("Successfully converted to long-lived token",
-			"expires_in_seconds", tokenResp.ExpiresIn,
-			"expires_at", expiresAt,
-			"token_type", tokenResp.NormalizedTokenType())
-	}
-
-	return nil
+	return c.storeLongLivedToken(resp, current, "convert to long-lived token")
 }
 
 // RefreshToken refreshes the current access token before it expires.
 // This extends the validity of your existing token without requiring user re-authorization.
 // The refreshed token automatically replaces the current token in storage.
-// Note: Only long-lived tokens can be refreshed.
+// Note: Only unexpired long-lived tokens that are at least 24 hours old can be refreshed.
 func (c *Client) RefreshToken(ctx context.Context) error {
-	c.mu.RLock()
-	currentToken := c.accessToken
-	c.mu.RUnlock()
-
-	if currentToken == "" {
+	current := c.currentToken()
+	if current.AccessToken == "" {
 		return NewAuthenticationError(401, "No access token to refresh", "Must have an existing token to refresh")
 	}
 
 	st := c.getState()
 	params := url.Values{
 		"grant_type":   {"th_refresh_token"},
-		"access_token": {currentToken},
+		"access_token": {current.AccessToken},
 	}
 
 	resp, err := c.httpClient.GETWithConfig(ctx, "/refresh_access_token", params, "", st.http)
@@ -293,51 +242,54 @@ func (c *Client) RefreshToken(ctx context.Context) error {
 		return tokenRequestError(ctx, "Failed to refresh token", err)
 	}
 
+	return c.storeLongLivedToken(resp, current, "refresh access token")
+}
+
+// storeLongLivedToken installs the token of a long-lived token response in
+// place of old. If the client's token changed while the request was running,
+// for example through ClearToken, the newer state wins and the response is
+// dropped.
+func (c *Client) storeLongLivedToken(resp *Response, old TokenInfo, action string) error {
 	if resp.StatusCode != http.StatusOK {
 		return c.handleTokenError(resp.StatusCode, resp.Body)
 	}
 
 	var tokenResp LongLivedTokenResponse
 	if err := json.Unmarshal(resp.Body, &tokenResp); err != nil {
-		return NewAPIError(resp.StatusCode, "Failed to parse token refresh response", err.Error(), "")
+		return NewAPIError(resp.StatusCode, "Failed to parse token response", err.Error(), "")
+	}
+	if tokenResp.AccessToken == "" {
+		return missingTokenError(resp)
 	}
 
-	// Update token info with refreshed token
 	now := time.Now()
-	var expiresAt time.Time
+	expiresAt := now.Add(longLivedTokenLifetime)
 	if tokenResp.ExpiresIn > 0 {
 		expiresAt = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	} else {
-		// Fallback if API doesn't provide expires_in (shouldn't happen for refreshed tokens)
-		expiresAt = now.Add(60 * 24 * time.Hour) // 60 days default
 	}
 
-	// Create new token info with refreshed token
-	c.mu.RLock()
-	var userID string
-	if c.tokenInfo != nil {
-		userID = c.tokenInfo.UserID
-	}
-	c.mu.RUnlock()
+	logger := c.getConfig().Logger
 
-	tokenInfo := &TokenInfo{
+	replaced, err := c.replaceToken(old.AccessToken, &TokenInfo{
 		AccessToken: tokenResp.AccessToken,
 		TokenType:   tokenResp.TokenType,
 		ExpiresAt:   expiresAt,
-		UserID:      userID,
+		UserID:      old.UserID,
 		CreatedAt:   now,
-	}
-
-	// Store the token using thread-safe method
-	if err := c.SetTokenInfo(tokenInfo); err != nil {
-		if logger := c.getConfig().Logger; logger != nil {
-			logger.Warn("Failed to store refreshed token", "error", err.Error())
+	})
+	if !replaced {
+		if logger != nil {
+			logger.Warn("Token changed during the request, dropping the response", "action", action)
 		}
+		return nil
 	}
 
-	// Log successful token refresh if logger is available
-	if logger := c.getConfig().Logger; logger != nil {
-		logger.Info("Successfully refreshed access token",
+	if logger != nil {
+		if err != nil {
+			logger.Warn("Failed to store token", "action", action, "error", err.Error())
+		}
+		logger.Info("Token request succeeded",
+			"action", action,
 			"expires_in_seconds", tokenResp.ExpiresIn,
 			"expires_at", expiresAt,
 			"token_type", tokenResp.NormalizedTokenType())
@@ -346,10 +298,37 @@ func (c *Client) RefreshToken(ctx context.Context) error {
 	return nil
 }
 
+// replaceToken sets the token if the client still has the one named old.
+func (c *Client) replaceToken(old string, tokenInfo *TokenInfo) (replaced bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.accessToken != old {
+		return false, nil
+	}
+	return true, c.setTokenLocked(tokenInfo)
+}
+
+// currentToken returns the client's token and its details, read together.
+func (c *Client) currentToken() TokenInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var info TokenInfo
+	if c.tokenInfo != nil {
+		info = *c.tokenInfo
+	}
+	info.AccessToken = c.accessToken
+	return info
+}
+
+func missingTokenError(resp *Response) *APIError {
+	return NewAPIError(resp.StatusCode, "Access token not returned", "API response missing access_token", resp.RequestID)
+}
+
 // tokenRequestError keeps err as the cause, so errors.Is still finds
-// context.Canceled and context.DeadlineExceeded.
+// context.Canceled and context.DeadlineExceeded. It is temporary only when a
+// retry could succeed, which a refused code or token never does.
 func tokenRequestError(ctx context.Context, message string, err error) *NetworkError {
-	return NewNetworkErrorWithCause(0, message, err.Error(), !contextDone(ctx), err)
+	return NewNetworkErrorWithCause(0, message, err.Error(), !contextDone(ctx) && isRetryableError(err), err)
 }
 
 // handleTokenError processes token-related API errors
@@ -413,6 +392,9 @@ func (c *Client) LoadTokenFromStorage() error {
 	if err != nil {
 		return err
 	}
+	if tokenInfo == nil {
+		return NewAuthenticationError(401, "No token stored", "Token storage returned no token")
+	}
 
 	// Check if loaded token is expired
 	if time.Now().After(tokenInfo.ExpiresAt) {
@@ -443,29 +425,27 @@ func (c *Client) LoadTokenFromStorage() error {
 // expiration times, validity checks, and calculated values useful for troubleshooting.
 // The returned map contains various fields like has_token, is_authenticated, expires_at, etc.
 func (c *Client) GetTokenDebugInfo() map[string]interface{} {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	token, info := c.getAccessTokenSafe(), c.GetTokenInfo()
 
 	debugInfo := map[string]interface{}{
-		"has_token":        c.accessToken != "",
-		"is_authenticated": c.IsAuthenticated(),
-		"is_expired":       c.IsTokenExpired(),
+		"has_token":        token != "",
+		"is_authenticated": token != "" && info != nil,
+		"is_expired":       info.expiresWithin(0),
 	}
 
-	if c.tokenInfo != nil {
-		now := time.Now()
-		timeUntilExpiry := c.tokenInfo.ExpiresAt.Sub(now)
+	if info != nil {
+		timeUntilExpiry := time.Until(info.ExpiresAt)
 
-		debugInfo["token_type"] = c.tokenInfo.TokenType
-		debugInfo["user_id"] = c.tokenInfo.UserID
-		debugInfo["created_at"] = c.tokenInfo.CreatedAt
-		debugInfo["expires_at"] = c.tokenInfo.ExpiresAt
+		debugInfo["token_type"] = info.TokenType
+		debugInfo["user_id"] = info.UserID
+		debugInfo["created_at"] = info.CreatedAt
+		debugInfo["expires_at"] = info.ExpiresAt
 		debugInfo["time_until_expiry"] = timeUntilExpiry.String()
 		debugInfo["expires_in_hours"] = timeUntilExpiry.Hours()
 		debugInfo["expires_in_days"] = timeUntilExpiry.Hours() / 24
-		debugInfo["expiring_soon_1h"] = c.IsTokenExpiringSoon(time.Hour)
-		debugInfo["expiring_soon_24h"] = c.IsTokenExpiringSoon(24 * time.Hour)
-		debugInfo["expiring_soon_7d"] = c.IsTokenExpiringSoon(7 * 24 * time.Hour)
+		debugInfo["expiring_soon_1h"] = info.expiresWithin(time.Hour)
+		debugInfo["expiring_soon_24h"] = info.expiresWithin(24 * time.Hour)
+		debugInfo["expiring_soon_7d"] = info.expiresWithin(7 * 24 * time.Hour)
 	}
 
 	return debugInfo
@@ -622,6 +602,10 @@ func (c *Client) SetTokenFromDebugInfo(accessToken string, debugResp *DebugToken
 
 	// Convert Unix timestamps to time.Time
 	expiresAt := time.Unix(debugResp.Data.ExpiresAt, 0)
+	if debugResp.Data.ExpiresAt <= 0 {
+		// The token is valid but has no expiry, so assume the usual lifetime
+		expiresAt = time.Now().Add(longLivedTokenLifetime)
+	}
 	issuedAt := time.Unix(debugResp.Data.IssuedAt, 0)
 
 	tokenInfo := &TokenInfo{

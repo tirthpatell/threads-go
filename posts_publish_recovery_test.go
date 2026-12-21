@@ -56,6 +56,8 @@ func containerStatusHandler(finishedRepeats int, terminalStatus string) (http.Ha
 // quirk where /threads_publish returns HTTP 500 + code 10 even though the
 // carousel was actually published. After the failed publish, recovery should:
 //   - confirm container status is PUBLISHED (polling-tolerant),
+//   - publish the container again, which returns the post's ID, but which this
+//     API refuses with code 10 too,
 //   - locate the published post via /me/threads using a content-based
 //     matcher (NOT the child container IDs we passed, which won't appear in
 //     the read-side `children` field — see makeCarouselMatcher's doc),
@@ -111,8 +113,10 @@ func TestCreateCarouselPost_RecoversAfterCode10(t *testing.T) {
 	if post == nil || post.ID != "recovered_post" {
 		t.Fatalf("expected recovered_post, got %#v", post)
 	}
-	if got := atomic.LoadInt32(&publishAttempts); got != 1 {
-		t.Errorf("expected exactly 1 publish attempt (code 10 non-retryable), got %d", got)
+	// Code 10 is not retried. The second attempt asks for the ID of the
+	// container's post, once its status is PUBLISHED.
+	if got := atomic.LoadInt32(&publishAttempts); got != 2 {
+		t.Errorf("expected 2 publish attempts, got %d", got)
 	}
 }
 

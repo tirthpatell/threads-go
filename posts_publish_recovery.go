@@ -33,6 +33,10 @@ var (
 // error in this case, not the recovery error.
 var errPublishNotRecovered = errors.New("publish not recovered")
 
+// errPublishedPostUnknown is returned instead for a container that did publish,
+// but whose post could not be identified.
+var errPublishedPostUnknown = errors.New("container is published, post unknown")
+
 // publishMatcher reports whether a post returned from /me/threads is the
 // post that the current publish attempt produced. Matchers are content-type
 // specific (carousel matches by text + topic_tag + children count + reply/
@@ -40,26 +44,38 @@ var errPublishNotRecovered = errors.New("publish not recovered")
 // helpers below.
 type publishMatcher func(*Post) bool
 
-// shouldAttemptPublishRecovery reports whether err matches the documented
-// Meta pattern where /threads_publish returns an error response despite the
-// container actually being published. Currently this is code 10
-// (GraphMethodException — "Application does not have permission for this
-// action"), which Meta returns from /threads_publish for some app/permission
-// configurations after-the-fact, with the container moving to PUBLISHED
-// regardless. See the Threads API troubleshooting docs (section "Publishing
-// Does Not Return a Media ID") for the canonical recovery strategy.
+// isFalsePublishError reports whether err matches the documented Meta pattern
+// where /threads_publish returns an error response despite the container
+// actually being published. Currently this is code 10 (GraphMethodException —
+// "Application does not have permission for this action"), which Meta returns
+// for some app/permission configurations after-the-fact, with the container
+// moving to PUBLISHED regardless. See the Threads API troubleshooting docs
+// (section "Publishing Does Not Return a Media ID"). The other case is a
+// success response without a usable ID; an APIError made for that has no HTTP
+// status.
+func isFalsePublishError(err error) bool {
+	base := extractBaseError(err)
+	if base == nil {
+		return false
+	}
+	return isNonRetryablePermanentErrorCode(base.Code) || (IsAPIError(err) && base.HTTPStatusCode == 0)
+}
+
+// shouldAttemptPublishRecovery reports whether the post may be live although
+// the publish failed with err: a false publish error, a server error, or no
+// complete answer at all.
 func shouldAttemptPublishRecovery(err error) bool {
 	base := extractBaseError(err)
 	if base == nil {
 		return false
 	}
-	return isNonRetryablePermanentErrorCode(base.Code)
+	return isFalsePublishError(err) || IsNetworkError(err) || base.HTTPStatusCode >= 500
 }
 
-// recoverFromPublishError is the single entry point Create*Post functions
+// recoverFromPublishError is the single entry point the publishing methods
 // call after a failed publishContainer. It short-circuits to errPublishNotRecovered
-// when the publish error is not one we know to be ambiguous (i.e. not
-// code 10), avoiding an extra Meta round-trip for genuine failures.
+// when the API clearly refused the publish, avoiding an extra Meta round-trip
+// for genuine failures.
 func (c *Client) recoverFromPublishError(
 	ctx context.Context,
 	containerID string,
@@ -67,10 +83,10 @@ func (c *Client) recoverFromPublishError(
 	publishErr error,
 	match publishMatcher,
 ) (*Post, error) {
-	if !shouldAttemptPublishRecovery(publishErr) {
+	if contextDone(ctx) || !shouldAttemptPublishRecovery(publishErr) {
 		return nil, errPublishNotRecovered
 	}
-	return c.tryRecoverPublishedPost(ctx, containerID, publishStart, match)
+	return c.tryRecoverPublishedPost(ctx, containerID, publishStart, isFalsePublishError(publishErr), match)
 }
 
 // recoverOrWrap is the canonical post-publish-error glue for Create*Post:
@@ -79,36 +95,49 @@ func (c *Client) recoverFromPublishError(
 //
 // Three outcomes:
 //
-//  1. Recovery succeeded → return the recovered post.
+//  1. Recovery succeeded → return the recovered post, or a PostFetchError if
+//     the post is live but could not be read or identified.
 //  2. Recovery was cut short by caller-context cancellation or deadline →
-//     propagate the ctx error verbatim. Callers (and any downstream
+//     return a PublishError around the ctx error. Callers (and any downstream
 //     classification, e.g. retry loops) rely on errors.Is(err, context.Xxx)
 //     to distinguish "the publish actually failed" from "we ran out of time
 //     during recovery"; swallowing the ctx error into the original publish
 //     error breaks that distinction.
 //  3. Recovery couldn't help (errPublishNotRecovered, a recovery-side HTTP
 //     error that isn't a context error, etc.) → surface the ORIGINAL
-//     publish error wrapped by wrapFmt. This is the case where the publish
+//     publish error in a PublishError. This is the case where the publish
 //     itself is what the caller needs to see.
 //
-// wrapFmt is a fmt.Errorf format string with a single %w verb, e.g.
-// "failed to publish carousel post: %w".
+// message starts the text of that error, e.g. "failed to publish carousel post".
 func (c *Client) recoverOrWrap(
 	ctx context.Context,
 	containerID string,
 	publishStart time.Time,
 	publishErr error,
 	match publishMatcher,
-	wrapFmt string,
+	message string,
 ) (*Post, error) {
 	recovered, recErr := c.recoverFromPublishError(ctx, containerID, publishStart, publishErr, match)
 	if recErr == nil {
 		return recovered, nil
 	}
-	if errors.Is(recErr, context.Canceled) || errors.Is(recErr, context.DeadlineExceeded) {
-		return nil, recErr
+	var fetchErr *PostFetchError
+	if errors.As(recErr, &fetchErr) {
+		return nil, fetchErr
 	}
-	return nil, fmt.Errorf(wrapFmt, publishErr)
+	if errors.Is(recErr, errPublishedPostUnknown) {
+		return nil, &PostFetchError{ContainerID: containerID, Cause: publishErr}
+	}
+	// Ask ctx, not recErr: the timeout of a recovery request also matches
+	// context.DeadlineExceeded
+	if contextDone(ctx) && !errors.Is(recErr, errPublishNotRecovered) {
+		return nil, &PublishError{ContainerID: containerID, Cause: recErr, message: "publishing was interrupted"}
+	}
+	if !errors.Is(recErr, errPublishNotRecovered) {
+		// Nothing shows that the post is not live
+		publishErr = notTemporary(publishErr)
+	}
+	return nil, &PublishError{ContainerID: containerID, Cause: publishErr, message: message}
 }
 
 // tryRecoverPublishedPost implements the Meta-documented recovery flow for
@@ -118,12 +147,13 @@ func (c *Client) recoverOrWrap(
 //     The publish response can arrive before the container's status row
 //     has been updated, so a single read can spuriously see FINISHED and
 //     mistake a successful publish for a real failure.
-//  2. List recent posts authored by this user since publishStart (minus a
-//     small skew buffer) and apply the caller-supplied matcher. The post
-//     can lag the container flip in the /me/threads index, so retry the
-//     list lookup briefly before giving up.
-//  3. Return the unique matching post, or errPublishNotRecovered if zero
-//     or more than one posts match across all attempts.
+//  2. Publish the container again. For a published container the API does not
+//     publish twice; it returns the ID of the existing post.
+//  3. If that is refused too, list recent posts authored by this user since
+//     publishStart (minus a small skew buffer) and apply the caller-supplied
+//     matcher, if there is one. The post can lag the container flip in the
+//     /me/threads index, so retry the list lookup briefly before giving up.
+//     Zero or more than one match across all attempts is not a recovery.
 //
 // The matcher MUST be content-specific enough to be unique per request even
 // under concurrent publishes from the same user. See each makeXxxMatcher
@@ -136,13 +166,25 @@ func (c *Client) tryRecoverPublishedPost(
 	ctx context.Context,
 	containerID string,
 	publishStart time.Time,
+	falseError bool,
 	match publishMatcher,
 ) (*Post, error) {
 	// Gate 1: poll until the container reports PUBLISHED. Terminal failure
 	// states (ERROR, EXPIRED) short-circuit to "not recovered" — the
 	// publish really didn't succeed.
-	if err := c.waitForContainerPublished(ctx, ContainerID(containerID)); err != nil {
+	if err := c.waitForContainerPublished(ctx, ContainerID(containerID), falseError); err != nil {
 		return nil, err
+	}
+
+	published, err := c.publishContainer(ctx, containerID)
+	if err == nil {
+		return c.fetchPublishedPost(ctx, containerID, published)
+	}
+	if contextDone(ctx) {
+		return nil, err
+	}
+	if match == nil {
+		return nil, errPublishedPostUnknown
 	}
 
 	// Gate 2: poll /me/threads for a matching post. The carousel just
@@ -165,7 +207,10 @@ func (c *Client) tryRecoverPublishedPost(
 			Since: sinceTS,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("recovery: failed to list recent posts: %w", err)
+			if contextDone(ctx) {
+				return nil, fmt.Errorf("recovery: failed to list recent posts: %w", err)
+			}
+			return nil, errPublishedPostUnknown
 		}
 
 		// Find a unique match. Fail closed on multiple matches — matchers
@@ -183,7 +228,7 @@ func (c *Client) tryRecoverPublishedPost(
 			}
 		}
 		if ambiguous {
-			return nil, errPublishNotRecovered
+			return nil, errPublishedPostUnknown
 		}
 		if found != nil {
 			return found, nil
@@ -191,13 +236,17 @@ func (c *Client) tryRecoverPublishedPost(
 		// Zero matches yet — fall through to next poll.
 	}
 
-	return nil, errPublishNotRecovered
+	return nil, errPublishedPostUnknown
 }
 
 // waitForContainerPublished polls the container's status endpoint until it
 // reports PUBLISHED, returns a terminal-failure sentinel, or the poll budget
-// is exhausted. Returns nil only when PUBLISHED is observed.
-func (c *Client) waitForContainerPublished(ctx context.Context, containerID ContainerID) error {
+// is exhausted. Returns nil only when PUBLISHED is observed, and
+// errPublishNotRecovered only when the container was not published. After a false
+// publish error the status can lag behind, so FINISHED is polled again; after
+// any other failure it means the publish did not happen.
+func (c *Client) waitForContainerPublished(ctx context.Context, containerID ContainerID, falseError bool) error {
+	lastErr := errPublishNotRecovered
 	for attempt := 0; attempt < maxRecoveryStatusPolls; attempt++ {
 		if attempt > 0 {
 			if err := sleepCtx(ctx, recoveryPollInterval); err != nil {
@@ -205,8 +254,14 @@ func (c *Client) waitForContainerPublished(ctx context.Context, containerID Cont
 			}
 		}
 
-		status, err := c.GetContainerStatus(ctx, containerID)
+		// After a failure of the server, the polls are the retries. One that does
+		// not answer at all has already cost the publish all of its retries.
+		status, err := c.containerStatus(ctx, containerID, falseError)
 		if err != nil {
+			if !falseError && !IsNetworkError(err) {
+				lastErr = err
+				continue
+			}
 			return fmt.Errorf("recovery: failed to fetch container status: %w", err)
 		}
 		switch status.Status {
@@ -215,20 +270,17 @@ func (c *Client) waitForContainerPublished(ctx context.Context, containerID Cont
 		case ContainerStatusError, ContainerStatusExpired:
 			// Terminal — the publish really did fail. No point polling.
 			return errPublishNotRecovered
+		case ContainerStatusFinished:
+			if !falseError {
+				return errPublishNotRecovered
+			}
+			lastErr = errPublishNotRecovered
+		default:
+			lastErr = errors.New("recovery: container is still " + status.Status)
 		}
-		// FINISHED or IN_PROGRESS — keep polling.
+		// Keep polling.
 	}
-	return errPublishNotRecovered
-}
-
-// sleepCtx waits for d or returns ctx's error if it's cancelled first.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
+	return lastErr
 }
 
 // makeCarouselMatcher returns a matcher for a published carousel post.

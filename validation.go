@@ -83,9 +83,10 @@ func (v *Validator) ValidatePostContent(content interface{}, _ int) error {
 }
 
 // ValidateTextLength validates text doesn't exceed maximum length.
-// The Threads API limits text posts to 500 characters (Unicode code points),
-// not 500 bytes. Using utf8.RuneCountInString ensures CJK and other
-// multi-byte characters are correctly counted as 1 character each.
+// The Threads API limits text posts to 500 characters, not 500 bytes, so
+// multi-byte characters such as CJK count as one. The API counts an emoji as
+// its UTF-8 bytes; that is not checked here, so it can still refuse a text
+// close to the limit.
 func (v *Validator) ValidateTextLength(text string, fieldName string) error {
 	if utf8.RuneCountInString(text) > MaxTextLength {
 		return NewValidationError(400,
@@ -96,24 +97,24 @@ func (v *Validator) ValidateTextLength(text string, fieldName string) error {
 	return nil
 }
 
+var urlPattern = regexp.MustCompile(`https?://[^\s]+`)
+
 // ValidateLinkCount validates that the text does not contain more than the allowed number of links
 func (v *Validator) ValidateLinkCount(text string, linkAttachmentURL string) error {
 	// Map to track unique URLs
 	uniqueURLs := make(map[string]bool)
 
 	// Helper to normalize URLs for uniqueness check
-	// This is a simple normalization (trim spaces/slashes).
 	normalize := func(u string) string {
-		u = strings.TrimSpace(u)
-		return strings.TrimRight(u, "/")
+		// Punctuation after a URL in a text belongs to the sentence. Both sides
+		// lose it, so that a URL that ends in some still equals itself.
+		return strings.TrimRight(strings.TrimSpace(u), ".,;:!?)]}>'\"/")
 	}
 
 	// 1. Extract URLs from text
 	// This regex captures http:// or https:// followed by non-whitespace characters
 	if text != "" {
-		re := regexp.MustCompile(`https?://[^\s]+`)
-		matches := re.FindAllString(text, -1)
-		for _, match := range matches {
+		for _, match := range urlPattern.FindAllString(text, -1) {
 			uniqueURLs[normalize(match)] = true
 		}
 	}
@@ -519,7 +520,7 @@ func (v *Validator) ValidateGIFAttachment(gifAttachment *GIFAttachment) error {
 	if gifAttachment.Provider != GIFProviderTenor && gifAttachment.Provider != GIFProviderGiphy {
 		return NewValidationError(400,
 			"Invalid GIF provider",
-			fmt.Sprintf("GIF provider '%s' is not supported. Supported providers: 'TENOR', 'GIPHY'", gifAttachment.Provider),
+			fmt.Sprintf("GIF provider '%s' is not supported. Supported provider: 'GIPHY'", gifAttachment.Provider),
 			"gif_attachment.provider")
 	}
 
@@ -580,25 +581,30 @@ func (cv *ConfigValidator) validateScopes(c *Config) error {
 		return fmt.Errorf("at least one scope is required")
 	}
 
-	validScopes := map[string]bool{
-		"threads_basic":             true,
-		"threads_content_publish":   true,
-		"threads_manage_insights":   true,
-		"threads_manage_replies":    true,
-		"threads_read_replies":      true,
-		"threads_manage_mentions":   true,
-		"threads_keyword_search":    true,
-		"threads_delete":            true,
-		"threads_location_tagging":  true,
-		"threads_profile_discovery": true,
-	}
+	return validateScopes(c.Scopes)
+}
 
-	for _, scope := range c.Scopes {
+// validScopes are the permissions of the Threads API
+var validScopes = map[string]bool{
+	"threads_basic":              true,
+	"threads_content_publish":    true,
+	"threads_manage_insights":    true,
+	"threads_manage_replies":     true,
+	"threads_read_replies":       true,
+	"threads_manage_mentions":    true,
+	"threads_keyword_search":     true,
+	"threads_delete":             true,
+	"threads_location_tagging":   true,
+	"threads_profile_discovery":  true,
+	"threads_share_to_instagram": true,
+}
+
+func validateScopes(scopes []string) error {
+	for _, scope := range scopes {
 		if !validScopes[scope] {
 			return fmt.Errorf("invalid scope: %s", scope)
 		}
 	}
-
 	return nil
 }
 

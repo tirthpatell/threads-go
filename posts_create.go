@@ -3,7 +3,6 @@ package threads
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -18,7 +17,7 @@ func (c *Client) CreateTextPost(ctx context.Context, content *TextPostContent) (
 	}
 
 	if strings.TrimSpace(content.Text) == "" {
-		return nil, NewValidationError(400, "Text content is required", ErrEmptyPostID, "text")
+		return nil, NewValidationError(400, "Text content is required", "Post must have text", "text")
 	}
 
 	// Ensure we have a valid token
@@ -37,20 +36,7 @@ func (c *Client) CreateTextPost(ctx context.Context, content *TextPostContent) (
 		return nil, fmt.Errorf("failed to create text container: %w", err)
 	}
 
-	// Wait for container to be ready
-	pollAttempts, pollInterval := c.containerPoll()
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
-		return nil, fmt.Errorf("container not ready for publishing: %w", err)
-	}
-
-	// Publish the container
-	publishStart := time.Now()
-	post, err := c.publishContainer(ctx, containerID)
-	if err != nil {
-		return c.recoverOrWrap(ctx, containerID, publishStart, err, makeTextMatcher(content), "failed to publish text post: %w")
-	}
-
-	return post, nil
+	return c.publishWhenReady(ctx, containerID, makeTextMatcher(content), "text post")
 }
 
 // CreateImagePost creates a new image post on Threads
@@ -75,23 +61,11 @@ func (c *Client) CreateImagePost(ctx context.Context, content *ImagePostContent)
 		return nil, fmt.Errorf("failed to create image container: %w", err)
 	}
 
-	// Wait for container to be ready
-	pollAttempts, pollInterval := c.containerPoll()
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
-		return nil, fmt.Errorf("container not ready for publishing: %w", err)
-	}
-
-	// Publish the container
-	publishStart := time.Now()
-	post, err := c.publishContainer(ctx, containerID)
-	if err != nil {
-		return c.recoverOrWrap(ctx, containerID, publishStart, err, makeImageMatcher(content), "failed to publish image post: %w")
-	}
-
-	return post, nil
+	return c.publishWhenReady(ctx, containerID, makeImageMatcher(content), "image post")
 }
 
-// CreateVideoPost creates a new video post on Threads
+// CreateVideoPost creates a new video post on Threads. A long video can need
+// more processing time than the default: see Config.ContainerPollTimeout.
 func (c *Client) CreateVideoPost(ctx context.Context, content *VideoPostContent) (*Post, error) {
 	// Validate content according to API limits
 	if err := c.ValidateVideoPostContent(content); err != nil {
@@ -113,20 +87,7 @@ func (c *Client) CreateVideoPost(ctx context.Context, content *VideoPostContent)
 		return nil, fmt.Errorf("failed to create video container: %w", err)
 	}
 
-	// Wait for container to be ready
-	pollAttempts, pollInterval := c.containerPoll()
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
-		return nil, fmt.Errorf("container not ready for publishing: %w", err)
-	}
-
-	// Publish the container
-	publishStart := time.Now()
-	post, err := c.publishContainer(ctx, containerID)
-	if err != nil {
-		return c.recoverOrWrap(ctx, containerID, publishStart, err, makeVideoMatcher(content), "failed to publish video post: %w")
-	}
-
-	return post, nil
+	return c.publishWhenReady(ctx, containerID, makeVideoMatcher(content), "video post")
 }
 
 // CreateCarouselPost creates a new carousel post on Threads
@@ -149,41 +110,34 @@ func (c *Client) CreateCarouselPost(ctx context.Context, content *CarouselPostCo
 	// The Threads API requires child containers to be in FINISHED status
 	type childResult struct {
 		index int
-		id    string
 		err   error
 	}
 	results := make(chan childResult, len(content.Children))
-	childCtx, cancelChildren := context.WithCancel(ctx)
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	childCtx, cancelChildren := context.WithCancel(parentCtx)
 	defer cancelChildren()
 	pollAttempts, pollInterval := c.containerPoll()
 
 	for i, childID := range content.Children {
-		go func(idx int, cID string) {
-			err := c.waitForContainerReady(childCtx, ContainerID(cID), pollAttempts, pollInterval)
-			results <- childResult{index: idx, id: cID, err: err}
+		go func(index int, id string) {
+			err := c.waitForContainerReady(childCtx, ContainerID(id), pollAttempts, pollInterval)
+			results <- childResult{index, err}
 		}(i, childID)
 	}
 
-	// Collect all results; cancel siblings as soon as any failure is seen
-	errs := make([]error, len(content.Children))
+	// The first failure cancels the siblings, whose errors then only say that
+	var childErr error
 	for range content.Children {
-		result := <-results
-		errs[result.index] = result.err
-		if result.err != nil {
+		if result := <-results; result.err != nil && childErr == nil {
+			childErr = fmt.Errorf("child container %d (%s) not ready: %w", result.index+1, content.Children[result.index], result.err)
 			cancelChildren()
 		}
 	}
-	// Report the first real failure, skipping cancellation side-effects from siblings
-	for i, err := range errs {
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("child container %d (%s) not ready: %w", i+1, content.Children[i], err)
-		}
-	}
-	// Fallback: if only cancellation errors exist, report the first one
-	for i, err := range errs {
-		if err != nil {
-			return nil, fmt.Errorf("child container %d (%s) not ready: %w", i+1, content.Children[i], err)
-		}
+	if childErr != nil {
+		return nil, childErr
 	}
 
 	// Create container first
@@ -192,22 +146,9 @@ func (c *Client) CreateCarouselPost(ctx context.Context, content *CarouselPostCo
 		return nil, fmt.Errorf("failed to create carousel container: %w", err)
 	}
 
-	// Wait for container to be ready
-	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
-		return nil, fmt.Errorf("container not ready for publishing: %w", err)
-	}
-
-	// Publish the container
-	publishStart := time.Now()
-	post, err := c.publishContainer(ctx, containerID)
-	if err != nil {
-		return c.recoverOrWrap(ctx, containerID, publishStart, err, makeCarouselMatcher(content), "failed to publish carousel post: %w")
-	}
-
-	return post, nil
+	return c.publishWhenReady(ctx, containerID, makeCarouselMatcher(content), "carousel post")
 }
 
-// CreateQuotePost creates a new quote post on Threads
 // CreateQuotePost creates a quote post using any supported content type with a quoted post ID.
 // This method acts as a router, directing to the appropriate creation method based on content type.
 //
@@ -217,31 +158,45 @@ func (c *Client) CreateCarouselPost(ctx context.Context, content *CarouselPostCo
 //   - *VideoPostContent: Creates a video quote post
 //   - *CarouselPostContent: Creates a carousel quote post
 //
-// The quotedPostID parameter specifies which post to quote.
+// The quotedPostID parameter specifies which post to quote. The content itself
+// is not modified.
 func (c *Client) CreateQuotePost(ctx context.Context, content interface{}, quotedPostID string) (*Post, error) {
 	if strings.TrimSpace(quotedPostID) == "" {
 		return nil, NewValidationError(400, "Quoted post ID is required", "Quote post must reference an existing post", "quoted_post_id")
 	}
 
+	// A nil content is passed on for the creation method to refuse
 	switch v := content.(type) {
 	case *TextPostContent:
-		// Set the quoted post ID and delegate to text post creation
-		v.QuotedPostID = quotedPostID
+		if v != nil {
+			quote := *v
+			quote.QuotedPostID = quotedPostID
+			v = &quote
+		}
 		return c.CreateTextPost(ctx, v)
 
 	case *ImagePostContent:
-		// Set the quoted post ID and delegate to image post creation
-		v.QuotedPostID = quotedPostID
+		if v != nil {
+			quote := *v
+			quote.QuotedPostID = quotedPostID
+			v = &quote
+		}
 		return c.CreateImagePost(ctx, v)
 
 	case *VideoPostContent:
-		// Set the quoted post ID and delegate to video post creation
-		v.QuotedPostID = quotedPostID
+		if v != nil {
+			quote := *v
+			quote.QuotedPostID = quotedPostID
+			v = &quote
+		}
 		return c.CreateVideoPost(ctx, v)
 
 	case *CarouselPostContent:
-		// Set the quoted post ID and delegate to carousel post creation
-		v.QuotedPostID = quotedPostID
+		if v != nil {
+			quote := *v
+			quote.QuotedPostID = quotedPostID
+			v = &quote
+		}
 		return c.CreateCarouselPost(ctx, v)
 
 	default:
@@ -284,7 +239,7 @@ func (c *Client) RepostPost(ctx context.Context, postID PostID) (*Post, error) {
 		return nil, NewAPIError(resp.StatusCode, "Repost ID not returned", "API response missing repost ID", resp.RequestID)
 	}
 
-	return c.fetchPublishedPost(ctx, repostResp.ID)
+	return c.fetchPublishedPost(ctx, "", publishedPost{ID: repostResp.ID})
 }
 
 // CreateMediaContainer creates a media container for use in carousel posts
@@ -332,9 +287,9 @@ func (c *Client) CreateMediaContainer(ctx context.Context, mediaType, mediaURL, 
 	return ConvertToContainerID(containerID), nil
 }
 
-// createTextContainer creates a container for text content
-func (c *Client) createTextContainer(ctx context.Context, content *TextPostContent) (string, error) {
-	builder := NewContainerBuilder().
+// textContainerParams returns the container parameters for text content
+func textContainerParams(content *TextPostContent) url.Values {
+	return NewContainerBuilder().
 		SetMediaType(MediaTypeText).
 		SetText(content.Text).
 		SetLinkAttachment(content.LinkAttachment).
@@ -349,14 +304,16 @@ func (c *Client) createTextContainer(ctx context.Context, content *TextPostConte
 		SetGIFAttachment(content.GIFAttachment).
 		SetIsGhostPost(content.IsGhostPost).
 		SetEnableReplyApprovals(content.EnableReplyApprovals).
-		SetIsMadeWithAI(content.IsMadeWithAI)
+		SetIsMadeWithAI(content.IsMadeWithAI).
+		SetShareToInstagram(content.ShareToInstagram, content.ShareToInstagramDarkMode).
+		SetAutoPublishText(content.AutoPublishText).
+		SetQuotePostID(content.QuotedPostID).
+		Build()
+}
 
-	// Add quoted post ID if this is a quote post
-	if content.QuotedPostID != "" {
-		builder.SetQuotePostID(content.QuotedPostID)
-	}
-
-	return c.createContainer(ctx, builder.Build())
+// createTextContainer creates a container for text content
+func (c *Client) createTextContainer(ctx context.Context, content *TextPostContent) (string, error) {
+	return c.createContainer(ctx, textContainerParams(content))
 }
 
 // createImageContainer creates a container for image content
@@ -374,12 +331,9 @@ func (c *Client) createImageContainer(ctx context.Context, content *ImagePostCon
 		SetTextEntities(content.TextEntities).
 		SetIsSpoilerMedia(content.IsSpoilerMedia).
 		SetEnableReplyApprovals(content.EnableReplyApprovals).
-		SetIsMadeWithAI(content.IsMadeWithAI)
-
-	// Add quoted post ID if this is a quote post
-	if content.QuotedPostID != "" {
-		builder.SetQuotePostID(content.QuotedPostID)
-	}
+		SetIsMadeWithAI(content.IsMadeWithAI).
+		SetShareToInstagram(content.ShareToInstagram, content.ShareToInstagramDarkMode).
+		SetQuotePostID(content.QuotedPostID)
 
 	return c.createContainer(ctx, builder.Build())
 }
@@ -399,19 +353,11 @@ func (c *Client) createVideoContainer(ctx context.Context, content *VideoPostCon
 		SetTextEntities(content.TextEntities).
 		SetIsSpoilerMedia(content.IsSpoilerMedia).
 		SetEnableReplyApprovals(content.EnableReplyApprovals).
-		SetIsMadeWithAI(content.IsMadeWithAI)
+		SetIsMadeWithAI(content.IsMadeWithAI).
+		SetShareToInstagram(content.ShareToInstagram, content.ShareToInstagramDarkMode).
+		SetQuotePostID(content.QuotedPostID)
 
-	// Add quoted post ID if this is a quote post
-	if content.QuotedPostID != "" {
-		builder.SetQuotePostID(content.QuotedPostID)
-	}
-
-	containerID, err := c.createContainer(ctx, builder.Build())
-	if err != nil {
-		return "", err
-	}
-
-	return containerID, nil
+	return c.createContainer(ctx, builder.Build())
 }
 
 // createCarouselContainer creates a container for carousel content
@@ -428,168 +374,168 @@ func (c *Client) createCarouselContainer(ctx context.Context, content *CarouselP
 		SetTextEntities(content.TextEntities).
 		SetIsSpoilerMedia(content.IsSpoilerMedia).
 		SetEnableReplyApprovals(content.EnableReplyApprovals).
-		SetIsMadeWithAI(content.IsMadeWithAI)
-
-	// Add quoted post ID if this is a quote post
-	if content.QuotedPostID != "" {
-		builder.SetQuotePostID(content.QuotedPostID)
-	}
+		SetIsMadeWithAI(content.IsMadeWithAI).
+		SetShareToInstagram(content.ShareToInstagram, content.ShareToInstagramDarkMode).
+		SetQuotePostID(content.QuotedPostID)
 
 	return c.createContainer(ctx, builder.Build())
 }
 
-// createAndPublishTextPostDirectly creates and publishes a text post directly when auto_publish_text is true
+// createAndPublishTextPostDirectly creates and publishes a text post with one
+// request, when auto_publish_text is true. Sending it twice would publish two
+// posts, so it is not retried when its outcome is unknown.
 func (c *Client) createAndPublishTextPostDirectly(ctx context.Context, content *TextPostContent) (*Post, error) {
-	builder := NewContainerBuilder().
-		SetMediaType(MediaTypeText).
-		SetText(content.Text).
-		SetAutoPublishText(true).
-		SetLinkAttachment(content.LinkAttachment).
-		SetPollAttachment(content.PollAttachment).
-		SetReplyControl(content.ReplyControl).
-		SetReplyTo(content.ReplyTo).
-		SetTopicTag(content.TopicTag).
-		SetAllowlistedCountryCodes(content.AllowlistedCountryCodes).
-		SetLocationID(content.LocationID).
-		SetTextEntities(content.TextEntities).
-		SetTextAttachment(content.TextAttachment).
-		SetGIFAttachment(content.GIFAttachment).
-		SetIsGhostPost(content.IsGhostPost).
-		SetEnableReplyApprovals(content.EnableReplyApprovals).
-		SetIsMadeWithAI(content.IsMadeWithAI)
-
-	// Get user ID from token info
-	userID := c.getUserID()
-	if !UserID(userID).Valid() {
-		return nil, NewAuthenticationError(401, "Invalid user ID", "Token contains an invalid user ID")
-	}
-
-	// Make API call to create and publish post directly
-	path := fmt.Sprintf("/%s/threads", userID)
-	resp, err := c.httpClient.POSTContext(ctx, path, builder.Build(), c.getAccessTokenSafe())
+	published, err := c.postForID(ctx, "threads", textContainerParams(content), true, "Post ID")
 	if err != nil {
 		return nil, err
 	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response - when auto_publish_text is true, the API returns the post ID directly
-	var post Post
-	if err := safeJSONUnmarshal(resp.Body, &post, "direct publish response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	// Validate that we got a valid post ID
-	if post.ID == "" {
-		return nil, NewAPIError(resp.StatusCode, "Post ID not returned", "API response missing post ID", resp.RequestID)
-	}
-
-	return c.fetchPublishedPost(ctx, post.ID)
+	return c.fetchPublishedPost(ctx, "", published)
 }
 
 // createContainer is a helper method to create containers with given parameters
 func (c *Client) createContainer(ctx context.Context, params url.Values) (string, error) {
-	// Get user ID from token info
-	userID := c.getUserID()
-	if !UserID(userID).Valid() {
-		return "", NewAuthenticationError(401, "Invalid user ID", "Token contains an invalid user ID")
+	container, err := c.postForID(ctx, "threads", params, false, "Container ID")
+	return container.ID, err
+}
+
+// publishContainer publishes a created container. Publishing a container again
+// is safe: the API returns the ID of the existing post.
+func (c *Client) publishContainer(ctx context.Context, containerID string) (publishedPost, error) {
+	if containerID == "" {
+		return publishedPost{}, NewValidationError(400, ErrEmptyContainerID, "Cannot publish without container ID", "container_id")
+	}
+	return c.postForID(ctx, "threads_publish", url.Values{"creation_id": {containerID}}, false, "Post ID")
+}
+
+// publishedPost is the API's answer to a request that creates or publishes
+type publishedPost struct {
+	ID                     string `json:"id"`
+	ShareToInstagramStatus string `json:"crossreshare_to_ig_status"`
+}
+
+// postForID sends a POST request to an edge of the authenticated user and
+// returns the ID in the response. notIdempotent stops retries of a request
+// whose outcome is unknown; idName names the ID in errors.
+func (c *Client) postForID(ctx context.Context, edge string, params url.Values, notIdempotent bool, idName string) (publishedPost, error) {
+	var result publishedPost
+
+	token := c.currentToken()
+	if !UserID(token.UserID).Valid() {
+		return result, NewAuthenticationError(401, "Invalid user ID", "Token contains an invalid user ID")
 	}
 
-	// Make API call to create container
-	path := fmt.Sprintf("/%s/threads", userID)
-	resp, err := c.httpClient.POSTContext(ctx, path, params, c.getAccessTokenSafe())
+	resp, err := c.httpClient.Do(&RequestOptions{
+		Method:        "POST",
+		Path:          fmt.Sprintf("/%s/%s", token.UserID, edge),
+		Body:          params,
+		Context:       ctx,
+		notIdempotent: notIdempotent,
+	}, token.AccessToken)
 	if err != nil {
+		return result, err
+	}
+
+	if resp.StatusCode != 200 {
+		return result, c.handleAPIError(resp)
+	}
+
+	if err := safeJSONUnmarshal(resp.Body, &result, edge+" response", resp.RequestID); err != nil {
+		return publishedPost{}, err
+	}
+
+	if result.ID == "" {
+		return result, NewAPIError(resp.StatusCode, idName+" not returned", "API response has no ID", resp.RequestID)
+	}
+
+	return result, nil
+}
+
+// publishWhenReady waits until the container can be published, publishes it and
+// returns the post. match finds the post if the API reports a failure although
+// it published; what names the post in errors.
+func (c *Client) publishWhenReady(ctx context.Context, containerID string, match publishMatcher, what string) (*Post, error) {
+	pollAttempts, pollInterval := c.containerPoll()
+	if err := c.waitForContainerReady(ctx, ContainerID(containerID), pollAttempts, pollInterval); err != nil {
+		return nil, fmt.Errorf("container not ready for publishing: %w", err)
+	}
+
+	publishStart := time.Now()
+	published, err := c.publishContainer(ctx, containerID)
+	if err != nil {
+		return c.recoverOrWrap(ctx, containerID, publishStart, err, match, "failed to publish "+what)
+	}
+
+	return c.fetchPublishedPost(ctx, containerID, published)
+}
+
+// CreateContainer creates a media container from the parameters of a
+// ContainerBuilder and returns its ID, without publishing it. Publish it within
+// 24 hours with PublishContainer, once GetContainerStatus reports FINISHED.
+func (c *Client) CreateContainer(ctx context.Context, params url.Values) (ContainerID, error) {
+	if params.Get("media_type") == "" {
+		return "", NewValidationError(400, "Media type is required", "Container parameters must have a media_type", "media_type")
+	}
+	if params.Get("auto_publish_text") == "true" {
+		return "", NewValidationError(400, "Invalid container", "Use CreateTextPost with AutoPublishText to publish without a container", "auto_publish_text")
+	}
+
+	if err := c.EnsureValidToken(ctx); err != nil {
 		return "", err
 	}
 
-	if resp.StatusCode != 200 {
-		return "", c.handleAPIError(resp)
-	}
-
-	// Parse response to get container ID
-	var containerResp struct {
-		ID string `json:"id"`
-	}
-
-	if err := json.Unmarshal(resp.Body, &containerResp); err != nil {
-		return "", NewAPIError(resp.StatusCode, "Failed to parse container response", err.Error(), resp.RequestID)
-	}
-
-	if containerResp.ID == "" {
-		return "", NewAPIError(resp.StatusCode, "Container ID not returned", "API response missing container ID", resp.RequestID)
-	}
-
-	return containerResp.ID, nil
+	containerID, err := c.createContainer(ctx, params)
+	return ContainerID(containerID), err
 }
 
-// publishContainer publishes a created container
-func (c *Client) publishContainer(ctx context.Context, containerID string) (*Post, error) {
-	if containerID == "" {
+// PublishContainer publishes a container made by CreateContainer, or by a
+// Create*Post method that returned a ContainerTimeoutError or PublishError. It
+// waits for the container like the Create*Post methods. Publishing the same
+// container again returns the existing post.
+func (c *Client) PublishContainer(ctx context.Context, containerID ContainerID) (*Post, error) {
+	if !containerID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyContainerID, "Cannot publish without container ID", "container_id")
 	}
 
-	// Get user ID from token info
-	userID := c.getUserID()
-	if !UserID(userID).Valid() {
-		return nil, NewAuthenticationError(401, "Invalid user ID", "Token contains an invalid user ID")
-	}
-
-	// Build request parameters
-	params := url.Values{
-		"creation_id": {containerID},
-	}
-
-	// Make API call to publish container
-	path := fmt.Sprintf("/%s/threads_publish", userID)
-	resp, err := c.httpClient.POSTContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	if err := c.EnsureValidToken(ctx); err != nil {
 		return nil, err
 	}
 
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response to get post ID
-	var publishResp struct {
-		ID string `json:"id"`
-	}
-
-	if err := json.Unmarshal(resp.Body, &publishResp); err != nil {
-		return nil, NewAPIError(resp.StatusCode, "Failed to parse publish response", err.Error(), resp.RequestID)
-	}
-
-	if publishResp.ID == "" {
-		return nil, NewAPIError(resp.StatusCode, "Post ID not returned", "API response missing post ID", resp.RequestID)
-	}
-
-	return c.fetchPublishedPost(ctx, publishResp.ID)
+	return c.publishWhenReady(ctx, containerID.String(), nil, "container")
 }
 
-// fetchPublishedPost returns the post the API has just published under postID:
-// the full post from GetPost, or with Config.SkipPostFetch set a Post holding
-// only the ID, without a request.
-func (c *Client) fetchPublishedPost(ctx context.Context, postID string) (*Post, error) {
+// fetchPublishedPost returns the post the API has just published: the full post
+// from GetPost, or with Config.SkipPostFetch set a Post holding only what the
+// publish response said, without a request. A failed fetch is a PostFetchError.
+func (c *Client) fetchPublishedPost(ctx context.Context, containerID string, published publishedPost) (*Post, error) {
 	if cfg := c.getConfig(); cfg != nil && cfg.SkipPostFetch {
-		return &Post{ID: postID}, nil
+		return &Post{ID: published.ID, ShareToInstagramStatus: published.ShareToInstagramStatus}, nil
 	}
-	return c.GetPost(ctx, ConvertToPostID(postID))
+	post, err := c.GetPost(ctx, ConvertToPostID(published.ID))
+	if err != nil {
+		return nil, &PostFetchError{
+			PostID:                 published.ID,
+			ContainerID:            containerID,
+			Cause:                  err,
+			ShareToInstagramStatus: published.ShareToInstagramStatus,
+		}
+	}
+	post.ShareToInstagramStatus = published.ShareToInstagramStatus
+	return post, nil
 }
 
-// containerPoll returns how many times and how often the Create*Post methods
-// check a new container's status before publishing it. Without
-// Config.ContainerPollInterval these are the defaults; a configured interval
-// changes the number of checks so that the total stays at containerPollTimeout.
+// containerPoll returns how many times and how often a new container's status is
+// checked before publishing it. The first check does not wait.
 func (c *Client) containerPoll() (maxAttempts int, interval time.Duration) {
+	cfg := c.getConfig()
 	interval = DefaultContainerPollInterval
-	if cfg := c.getConfig(); cfg != nil && cfg.ContainerPollInterval > 0 {
+	if cfg.ContainerPollInterval > 0 {
 		interval = cfg.ContainerPollInterval
 	}
-	// Round up, so the checks cover at least containerPollTimeout
-	maxAttempts = int((containerPollTimeout + interval - 1) / interval)
-	return maxAttempts, interval
+	if cfg.ContainerPollTimeout > 0 {
+		// Round up and add the first check, so the waits cover the timeout
+		return int((cfg.ContainerPollTimeout+interval-1)/interval) + 1, interval
+	}
+	return int((containerPollTimeout + interval - 1) / interval), interval
 }
 
 // GetContainerStatus retrieves the status of a media container
@@ -599,73 +545,54 @@ func (c *Client) containerPoll() (maxAttempts int, interval time.Duration) {
 // - Status: Current status (IN_PROGRESS, FINISHED, PUBLISHED, ERROR, EXPIRED)
 // - ErrorMessage: Error details if status is ERROR
 func (c *Client) GetContainerStatus(ctx context.Context, containerID ContainerID) (*ContainerStatus, error) {
+	return c.containerStatus(ctx, containerID, true)
+}
+
+func (c *Client) containerStatus(ctx context.Context, containerID ContainerID, retries bool) (*ContainerStatus, error) {
 	if !containerID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyContainerID, "Cannot check status without container ID", "container_id")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Build request parameters with container status fields
-	params := url.Values{
-		"fields": {ContainerStatusFields},
-	}
-
-	// Make API call to get container status
-	path := fmt.Sprintf("/%s", containerID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var status ContainerStatus
+	params := url.Values{"fields": {ContainerStatusFields}}
+	if err := c.getJSONWithRetries(ctx, "/"+containerID.String(), params, &status, "container status response", retries); err != nil {
 		return nil, fmt.Errorf("failed to get container status: %w", err)
 	}
 
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var status ContainerStatus
-	if err := safeJSONUnmarshal(resp.Body, &status, "container status response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	// Validate response
 	if status.ID == "" {
-		return nil, NewAPIError(resp.StatusCode, "Container ID not returned", "API response missing container ID", resp.RequestID)
+		return nil, NewAPIError(200, "Container ID not returned", "API response missing container ID", "")
 	}
-
 	if status.Status == "" {
-		return nil, NewAPIError(resp.StatusCode, "Container status not returned", "API response missing container status", resp.RequestID)
+		return nil, NewAPIError(200, "Container status not returned", "API response missing container status", "")
 	}
 
 	return &status, nil
 }
 
-// waitForContainerReady polls the container status until it's ready to be published
-// Returns a *ContainerError if the container fails or expires, and an error if it times out. Respects context cancellation
-// by using select with ctx.Done() instead of bare time.Sleep.
+// waitForContainerReady polls the container status until it can be published.
+// It returns a *ContainerError if the container fails or expires, a
+// *ContainerTimeoutError if it is not ready in time, and ctx's error if ctx
+// ends first.
 func (c *Client) waitForContainerReady(ctx context.Context, containerID ContainerID, maxAttempts int, pollInterval time.Duration) error {
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepCtx(ctx, pollInterval); err != nil {
+				return err
+			}
+		}
+
 		status, err := c.GetContainerStatus(ctx, containerID)
 		if err != nil {
 			return fmt.Errorf("failed to check container status: %w", err)
 		}
 
 		switch status.Status {
-		case ContainerStatusFinished:
+		case ContainerStatusFinished, ContainerStatusPublished:
 			return nil
 		case ContainerStatusError, ContainerStatusExpired:
 			return &ContainerError{ContainerID: containerID.String(), Status: status.Status, Message: status.ErrorMessage}
-		default:
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(pollInterval):
-				continue
-			}
 		}
 	}
 
-	return fmt.Errorf("timeout waiting for container to be ready after %d attempts", maxAttempts)
+	return &ContainerTimeoutError{ContainerID: containerID.String(), Attempts: maxAttempts}
 }

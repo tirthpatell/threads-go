@@ -12,59 +12,7 @@ func (c *Client) GetUser(ctx context.Context, userID UserID) (*User, error) {
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve user without ID", "user_id")
 	}
-
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters for user fields based on Threads API documentation
-	params := url.Values{
-		"fields": {UserProfileFields},
-	}
-
-	// Make API call to get user
-	path := fmt.Sprintf("/%s", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	// Handle specific error cases for non-existent users
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	// Handle permission errors
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var apiUser struct {
-		ID                       string `json:"id"`
-		Username                 string `json:"username"`
-		ThreadsProfilePictureURL string `json:"threads_profile_picture_url,omitempty"`
-		ThreadsBiography         string `json:"threads_biography,omitempty"`
-	}
-
-	if err := safeJSONUnmarshal(resp.Body, &apiUser, "user profile", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	// Convert to our User struct format
-	user := &User{
-		ID:            apiUser.ID,
-		Username:      apiUser.Username,
-		ProfilePicURL: apiUser.ThreadsProfilePictureURL,
-		Biography:     apiUser.ThreadsBiography,
-	}
-
-	return user, nil
+	return c.getUserFields(ctx, userID, UserProfileFields)
 }
 
 // GetMe retrieves the authenticated user's profile information
@@ -118,54 +66,26 @@ func (c *Client) GetUserFields(ctx context.Context, userID UserID, fields []stri
 		return nil, NewValidationError(400, "No valid fields specified", "Must specify at least one valid field", "fields")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
+	return c.getUserFields(ctx, userID, strings.Join(validFields, ","))
+}
 
-	// Build query parameters
-	params := url.Values{
-		"fields": {strings.Join(validFields, ",")},
-	}
-
-	// Make API call to get user
-	path := fmt.Sprintf("/%s", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
-		return nil, err
-	}
-
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response with all possible fields
+func (c *Client) getUserFields(ctx context.Context, userID UserID, fields string) (*User, error) {
+	// The API names some fields differently from User
 	var apiUser struct {
 		ID                       string         `json:"id"`
 		Username                 string         `json:"username"`
-		Name                     string         `json:"name,omitempty"`
-		ThreadsProfilePictureURL string         `json:"threads_profile_picture_url,omitempty"`
-		ThreadsBiography         string         `json:"threads_biography,omitempty"`
-		IsVerified               bool           `json:"is_verified,omitempty"`
-		RecentlySearchedKeywords []RecentSearch `json:"recently_searched_keywords,omitempty"`
-		IsEligibleForGeoGating   bool           `json:"is_eligible_for_geo_gating,omitempty"`
+		Name                     string         `json:"name"`
+		ThreadsProfilePictureURL string         `json:"threads_profile_picture_url"`
+		ThreadsBiography         string         `json:"threads_biography"`
+		IsVerified               bool           `json:"is_verified"`
+		RecentlySearchedKeywords []RecentSearch `json:"recently_searched_keywords"`
+		IsEligibleForGeoGating   bool           `json:"is_eligible_for_geo_gating"`
 	}
-
-	if err := safeJSONUnmarshal(resp.Body, &apiUser, "user response", resp.RequestID); err != nil {
+	if err := c.getJSON(ctx, "/"+userID.String(), url.Values{"fields": {fields}}, &apiUser, "user response"); err != nil {
 		return nil, err
 	}
 
-	// Convert to our User struct format
-	user := &User{
+	return &User{
 		ID:                       apiUser.ID,
 		Username:                 apiUser.Username,
 		Name:                     apiUser.Name,
@@ -174,123 +94,40 @@ func (c *Client) GetUserFields(ctx context.Context, userID UserID, fields []stri
 		IsVerified:               apiUser.IsVerified,
 		RecentlySearchedKeywords: apiUser.RecentlySearchedKeywords,
 		IsEligibleForGeoGating:   apiUser.IsEligibleForGeoGating,
-	}
-
-	return user, nil
+	}, nil
 }
 
 // LookupPublicProfile looks up a public profile by username
 func (c *Client) LookupPublicProfile(ctx context.Context, username string) (*PublicUser, error) {
-	if strings.TrimSpace(username) == "" {
-		return nil, NewValidationError(400, "Username is required", "Cannot lookup profile without username", "username")
-	}
-
-	// Remove @ symbol if present
-	username = strings.TrimPrefix(username, "@")
-
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters
-	params := url.Values{
-		"username": {username},
-	}
-
-	// Make API call to lookup public profile
-	path := "/profile_lookup"
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
+	username, err := cleanUsername(username, "Cannot lookup profile without username")
 	if err != nil {
 		return nil, err
 	}
 
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "Profile not found", fmt.Sprintf("Public profile with username %s not found", username), "username")
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
 	var publicUser PublicUser
-	if err := safeJSONUnmarshal(resp.Body, &publicUser, "public profile response", resp.RequestID); err != nil {
+	if err := c.getJSON(ctx, "/profile_lookup", url.Values{"username": {username}}, &publicUser, "public profile response"); err != nil {
 		return nil, err
 	}
-
 	return &publicUser, nil
 }
 
 // GetPublicProfilePosts retrieves posts from a public profile by username
 func (c *Client) GetPublicProfilePosts(ctx context.Context, username string, opts *PostsOptions) (*PostsResponse, error) {
-	if strings.TrimSpace(username) == "" {
-		return nil, NewValidationError(400, "Username is required", "Cannot retrieve posts without username", "username")
-	}
-
-	// Remove @ symbol if present
-	username = strings.TrimPrefix(username, "@")
-
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Validate options
-	validator := NewValidator()
-	if err := validator.ValidatePostsOptions(opts); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with enhanced fields from API documentation
-	params := url.Values{
-		"username": {username},
-		"fields":   {opts.fields(PostExtendedFields)},
-	}
-
-	// Add pagination and filtering options if provided
-	if opts != nil {
-		if opts.Limit > 0 {
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
-		if opts.Since > 0 {
-			params.Set("since", fmt.Sprintf("%d", opts.Since))
-		}
-		if opts.Until > 0 {
-			params.Set("until", fmt.Sprintf("%d", opts.Until))
-		}
-	}
-
-	// Make API call to get public profile posts
-	path := "/profile_posts"
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
+	username, err := cleanUsername(username, "Cannot retrieve posts without username")
 	if err != nil {
 		return nil, err
 	}
+	return c.listPosts(ctx, "/profile_posts", url.Values{"username": {username}}, opts, PostExtendedFields, "public profile posts")
+}
 
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "Profile not found", fmt.Sprintf("Public profile with username %s not found", username), "username")
+// cleanUsername removes surrounding space and a leading @, and refuses an
+// empty username with details.
+func cleanUsername(username, details string) (string, error) {
+	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if username == "" {
+		return "", NewValidationError(400, "Username is required", details, "username")
 	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var postsResp PostsResponse
-	if err := safeJSONUnmarshal(resp.Body, &postsResp, "public profile posts", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &postsResp, nil
+	return username, nil
 }
 
 // GetUserReplies retrieves all replies created by a user
@@ -299,66 +136,9 @@ func (c *Client) GetUserReplies(ctx context.Context, userID UserID, opts *PostsO
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve replies without user ID", "user_id")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Validate options
-	validator := NewValidator()
-	if err := validator.ValidatePostsOptions(opts); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with reply-specific fields from API documentation
-	params := url.Values{
-		"fields": {opts.fields(ReplyFields)},
-	}
-
-	// Add pagination and filtering options if provided
-	if opts != nil {
-		if opts.Limit > 0 {
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
-		if opts.Since > 0 {
-			params.Set("since", fmt.Sprintf("%d", opts.Since))
-		}
-		if opts.Until > 0 {
-			params.Set("until", fmt.Sprintf("%d", opts.Until))
-		}
-	}
-
-	// Make API call to get user replies
-	path := fmt.Sprintf("/%s/replies", userID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
+	replies, err := c.listPosts(ctx, fmt.Sprintf("/%s/replies", userID), url.Values{}, opts, ReplyFields, "user replies")
 	if err != nil {
 		return nil, err
 	}
-
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "User not found", fmt.Sprintf("User with ID %s does not exist or is not accessible", userID.String()), "user_id")
-	}
-
-	if resp.StatusCode == 403 {
-		return nil, NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot access replies for user %s - insufficient permissions", userID.String()))
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var repliesResp RepliesResponse
-	if err := safeJSONUnmarshal(resp.Body, &repliesResp, "user replies", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &repliesResp, nil
+	return &RepliesResponse{Data: replies.Data, Paging: replies.Paging}, nil
 }

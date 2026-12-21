@@ -9,7 +9,7 @@ import "time"
 // API Limits
 const (
 	// Text limits
-	MaxTextLength           = 500   // Maximum characters for post text
+	MaxTextLength           = 500   // Maximum characters for post text; the API counts an emoji as its UTF-8 bytes
 	MaxTextAttachmentLength = 10000 // Maximum characters for text attachment plaintext
 	MaxTextEntities         = 10    // Maximum text spoiler entities per post
 	MaxLinks                = 5     // Maximum number of links in a post
@@ -23,7 +23,11 @@ const (
 	MaxCarouselItems = 20 // Maximum items in a carousel
 
 	// Reply processing
-	ReplyPublishDelay = 10 * time.Second // Recommended delay before publishing reply
+
+	// ReplyPublishDelay was the fixed wait of CreateReply before publishing.
+	//
+	// Deprecated: CreateReply checks the container's status instead.
+	ReplyPublishDelay = 10 * time.Second
 
 	// Poll limits
 	MinPollOptions      = 2  // Minimum poll options (A and B required)
@@ -98,13 +102,13 @@ const (
 	DefaultContainerPollMaxAttempts = 30              // Maximum number of polling attempts
 	DefaultContainerPollInterval    = 1 * time.Second // Interval between polling attempts
 
-	// Limits for Config.ContainerPollInterval. A configured interval can only
-	// shorten the wait between checks: the Create*Post methods stop checking
-	// after containerPollTimeout whatever the interval is, so a longer one
-	// would only mean fewer checks in the same time.
-	minContainerPollInterval = 100 * time.Millisecond
-	maxContainerPollInterval = DefaultContainerPollInterval
-	containerPollTimeout     = DefaultContainerPollMaxAttempts * DefaultContainerPollInterval
+	// Limits for Config.ContainerPollInterval. Within the default timeout an
+	// interval longer than the default would only mean fewer checks in the same
+	// time; it makes sense once ContainerPollTimeout is longer.
+	minContainerPollInterval     = 100 * time.Millisecond
+	maxContainerPollInterval     = DefaultContainerPollInterval
+	maxLongContainerPollInterval = time.Minute
+	containerPollTimeout         = DefaultContainerPollMaxAttempts * DefaultContainerPollInterval
 )
 
 // Media Types
