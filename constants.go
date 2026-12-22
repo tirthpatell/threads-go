@@ -45,7 +45,7 @@ const (
 	MaxOEmbedWidth = 658 // Maximum maxwidth of an embed in pixels
 
 	// Library version
-	Version = "1.15.0"
+	Version = "1.16.0"
 
 	// HTTP client defaults
 	DefaultHTTPTimeout         = 30 * time.Second // Default HTTP request timeout

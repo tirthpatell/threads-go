@@ -20,7 +20,7 @@ A clear and concise description of what you expected to happen.
 The full error text, including the `fbtrace_id` if there is one.
 
 **Versions**
- - threads-go: [e.g. v1.15.0]
+ - threads-go: [e.g. v1.16.0]
  - Go: [output of `go version`]
 
 **Additional context**
