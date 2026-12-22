@@ -183,6 +183,41 @@ func TestEnsureValidToken_SlowRefreshStillArrives(t *testing.T) {
 	waitForToken(t, client, "new")
 }
 
+// TestEnsureValidToken_ExpiresWhileWaiting: the token lasts for less time than
+// the caller waits for its refresh, so the wait must not end with the old token.
+func TestEnsureValidToken_ExpiresWhileWaiting(t *testing.T) {
+	for name, status := range map[string]int{"refresh arrives": 200, "refresh is refused": 400} {
+		t.Run(name, func(t *testing.T) {
+			var refreshes, sentExpired atomic.Int32
+			client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/refresh_access_token" {
+					if refreshes.Add(1) == 1 {
+						time.Sleep(600 * time.Millisecond)
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"access_token":"new","token_type":"bearer","expires_in":5184000}`))
+					return
+				}
+				if r.Header.Get("Authorization") == "Bearer old" {
+					sentExpired.Add(1)
+				}
+				_, _ = w.Write([]byte(`{"id":"1"}`))
+			}))
+			setToken(t, client, "old", 200*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second) // waits 0.5 s
+			defer cancel()
+			_, err := client.GetPost(ctx, "1")
+			if (err == nil) != (status == 200) {
+				t.Errorf("err = %v", err)
+			}
+			if sentExpired.Load() != 0 {
+				t.Error("the request was sent with the expired token")
+			}
+		})
+	}
+}
+
 // TestEnsureValidToken_RefreshIsRetried: one failed answer must not cost a token
 // that is about to expire its last refresh.
 func TestEnsureValidToken_RefreshIsRetried(t *testing.T) {

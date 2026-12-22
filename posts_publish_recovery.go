@@ -133,7 +133,7 @@ func (c *Client) recoverOrWrap(
 	if contextDone(ctx) && !errors.Is(recErr, errPublishNotRecovered) {
 		return nil, &PublishError{ContainerID: containerID, Cause: recErr, message: "publishing was interrupted"}
 	}
-	if !errors.Is(recErr, errPublishNotRecovered) {
+	if contextDone(ctx) || !errors.Is(recErr, errPublishNotRecovered) {
 		// Nothing shows that the post is not live
 		publishErr = notTemporary(publishErr)
 	}
@@ -255,9 +255,9 @@ func (c *Client) recentPosts(ctx context.Context, userID UserID, since int64) ([
 // waitForContainerPublished polls the container's status endpoint until it
 // reports PUBLISHED, returns a terminal-failure sentinel, or the poll budget
 // is exhausted. Returns nil only when PUBLISHED is observed, and
-// errPublishNotRecovered only when the container was not published. After a false
-// publish error the status can lag behind, so FINISHED is polled again; after
-// any other failure it means the publish did not happen.
+// errPublishNotRecovered only when the container cannot be published any more.
+// FINISHED proves neither: the publish can still be running, or its status lag
+// behind.
 func (c *Client) waitForContainerPublished(ctx context.Context, containerID ContainerID, falseError bool) error {
 	lastErr := errPublishNotRecovered
 	for attempt := 0; attempt < maxRecoveryStatusPolls; attempt++ {
@@ -283,15 +283,9 @@ func (c *Client) waitForContainerPublished(ctx context.Context, containerID Cont
 		case ContainerStatusError, ContainerStatusExpired:
 			// Terminal — the publish really did fail. No point polling.
 			return errPublishNotRecovered
-		case ContainerStatusFinished:
-			if !falseError {
-				return errPublishNotRecovered
-			}
-			lastErr = errPublishNotRecovered
-		default:
-			lastErr = errors.New("recovery: container is still " + status.Status)
 		}
 		// Keep polling.
+		lastErr = errors.New("recovery: container is still " + status.Status)
 	}
 	return lastErr
 }

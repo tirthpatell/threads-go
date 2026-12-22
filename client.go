@@ -926,6 +926,9 @@ func (c *Client) refreshInTime(ctx context.Context, token TokenInfo) error {
 	case <-ctx.Done():
 		return fmt.Errorf("failed to refresh token: %w", ctx.Err())
 	}
+	if c.IsAuthenticated() && c.IsTokenExpired() {
+		return c.EnsureValidToken(ctx) // Expired meanwhile, so wait for a new one
+	}
 	return c.requireToken()
 }
 

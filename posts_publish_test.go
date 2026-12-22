@@ -118,12 +118,6 @@ func TestPublish_StatusCheckFails(t *testing.T) {
 			t.Errorf("err = %v, want a PublishError that is not transient", err)
 		}
 	})
-	t.Run("not published after all", func(t *testing.T) {
-		api := publishAPI(map[string][]apiResponse{publishRoute: {down}})
-		if _, err := createImage(testClient(t, api)); !IsTransientError(err) {
-			t.Errorf("err = %v, want a transient error", err)
-		}
-	})
 }
 
 func TestPublish_ConnectionDropsAfterPublishing(t *testing.T) {
@@ -144,19 +138,51 @@ func TestPublish_ConnectionDropsAfterPublishing(t *testing.T) {
 	}
 }
 
-// TestPublish_FailureIsNotRecovered: the container shows that nothing was
-// published, so the original error comes back after one status check.
+// TestPublish_FailureIsNotRecovered: the container never leaves FINISHED, so the
+// original error comes back. That is no proof that the publish failed, so the
+// error must not suggest to create the post anew.
 func TestPublish_FailureIsNotRecovered(t *testing.T) {
-	api := publishAPI(map[string][]apiResponse{publishRoute: {{503, `{"error":{"message":"down","code":2}}`}}})
+	api := publishAPI(map[string][]apiResponse{publishRoute: {{503, `{"error":{"message":"down","code":2,"is_transient":true}}`}}})
 	client := testClient(t, api)
 	disableRetries(client)
 
 	_, err := createImage(client)
-	if err == nil || !strings.Contains(err.Error(), "failed to publish image post") || !strings.Contains(err.Error(), "down") {
+	var publishErr *PublishError
+	if !errors.As(err, &publishErr) || !strings.Contains(err.Error(), "failed to publish image post") || !strings.Contains(err.Error(), "down") {
 		t.Errorf("err = %v, want the publish error", err)
 	}
-	if checks, publishes := api.count("GET /c1"), api.count(publishRoute); checks != 2 || publishes != 1 {
-		t.Errorf("status checks = %d, publishes = %d; want 2 and 1", checks, publishes)
+	if IsTransientError(err) {
+		t.Error("reported as transient, but the post can still go live")
+	}
+	if checks, publishes := api.count("GET /c1"), api.count(publishRoute); checks != 1+maxRecoveryStatusPolls || publishes != 1 {
+		t.Errorf("status checks = %d, publishes = %d; want %d and 1", checks, publishes, 1+maxRecoveryStatusPolls)
+	}
+}
+
+// TestPublish_SettlesLate: the publish is still running when its request fails,
+// so the container is FINISHED at first.
+func TestPublish_SettlesLate(t *testing.T) {
+	finished := apiResponse{200, `{"id":"c1","status":"FINISHED"}`}
+	api := publishAPI(map[string][]apiResponse{
+		"GET /c1":    {finished, finished, finished, {200, `{"id":"c1","status":"PUBLISHED"}`}},
+		publishRoute: {{504, ``}, {200, `{"id":"p1"}`}},
+	})
+	client := testClient(t, api)
+	disableRetries(client)
+	if post, err := createImage(client); err != nil || post.ID != "p1" {
+		t.Errorf("post = %+v, err = %v; want p1", post, err)
+	}
+}
+
+// TestPublish_ContainerFailed: here nothing can go live any more, so a transient
+// error stays transient.
+func TestPublish_ContainerFailed(t *testing.T) {
+	api := publishAPI(map[string][]apiResponse{
+		"GET /c1":    {{200, `{"id":"c1","status":"FINISHED"}`}, {200, `{"id":"c1","status":"ERROR"}`}},
+		publishRoute: {{503, `{"error":{"message":"down","code":2,"is_transient":true}}`}},
+	})
+	if _, err := createImage(testClient(t, api)); !IsTransientError(err) {
+		t.Errorf("err = %v, want a transient error", err)
 	}
 }
 
