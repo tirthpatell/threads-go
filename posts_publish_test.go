@@ -176,6 +176,50 @@ func TestPublish_LiveButUnknownPost(t *testing.T) {
 	}
 }
 
+// TestPublish_RecoveryEndsHalfway: whatever stops the recovery of a live post,
+// the error must say that the post is live, or at least not suggest a retry.
+func TestPublish_RecoveryEndsHalfway(t *testing.T) {
+	ready := apiResponse{200, `{"id":"c1","status":"FINISHED"}`}
+	published := []apiResponse{ready, {200, `{"id":"c1","status":"PUBLISHED"}`}}
+	transient := apiResponse{500, `{"error":{"message":"down","code":2,"is_transient":true}}`}
+	publishContainer := func(c *Client) (*Post, error) { return c.PublishContainer(context.Background(), "c1") }
+	tests := []struct {
+		name       string
+		publish    func(*Client) (*Post, error)
+		routes     map[string][]apiResponse
+		wantPostID string
+		wantLive   bool
+	}{
+		{"recovered, but not readable", createImage, map[string][]apiResponse{
+			"GET /c1": published, publishRoute: {{500, code10}, {200, `{"id":"p1"}`}}, "GET /p1": {transient},
+		}, "p1", true},
+		{"nothing to search for", publishContainer, map[string][]apiResponse{
+			"GET /c1": published, publishRoute: {{500, code10}},
+		}, "", true},
+		{"search fails", createImage, map[string][]apiResponse{
+			"GET /c1": published, publishRoute: {{500, code10}}, "GET /12345/threads": {transient},
+		}, "", true},
+		{"still in progress", createImage, map[string][]apiResponse{
+			"GET /c1": {ready, {200, `{"id":"c1","status":"IN_PROGRESS"}`}}, publishRoute: {transient},
+		}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.publish(testClient(t, publishAPI(tt.routes)))
+			if err == nil || IsTransientError(err) {
+				t.Fatalf("err = %v, want an error that is not transient", err)
+			}
+			var fetchErr *PostFetchError
+			if live := errors.As(err, &fetchErr); live != tt.wantLive {
+				t.Fatalf("err = %v, PostFetchError = %v, want %v", err, live, tt.wantLive)
+			}
+			if tt.wantLive && (fetchErr.PostID != tt.wantPostID || fetchErr.ContainerID != "c1") {
+				t.Errorf("err = %+v, want post %q of container c1", fetchErr, tt.wantPostID)
+			}
+		})
+	}
+}
+
 // TestPublish_ReplyIsFoundAmongReplies: /threads lists no replies, so the last
 // resort has to look at /replies too.
 func TestPublish_ReplyIsFoundAmongReplies(t *testing.T) {
