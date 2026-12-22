@@ -93,7 +93,8 @@ type Post struct {
 	TextAttachment          *TextAttachment       `json:"text_attachment,omitempty"`
 	AllowlistedCountryCodes []string              `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string                `json:"location_id,omitempty"`
-	Location                *Location             `json:"location,omitempty"`
+	// Location has only the ID and Name; GetLocation returns the rest.
+	Location *Location `json:"location,omitempty"`
 	// ShareToInstagramStatus is "SUCCESS" or "FAILED" on a post just published with
 	// ShareToInstagram. Empty means the API did not say whether the Story was created.
 	ShareToInstagramStatus string `json:"crossreshare_to_ig_status,omitempty"`
@@ -489,7 +490,7 @@ type SearchOptions struct {
 	Until          int64      `json:"until,omitempty"` // Unix timestamp
 	Before         string     `json:"before,omitempty"`
 	After          string     `json:"after,omitempty"`
-	// Fields lists the post fields to request. Empty requests PostExtendedFields.
+	// Fields lists the post fields to request. Empty requests PublicPostFields.
 	Fields []string `json:"fields,omitempty"`
 }
 
@@ -587,8 +588,8 @@ type PublishingLimits struct {
 	DeleteConfig             QuotaConfig `json:"delete_config"`
 	LocationSearchQuotaUsage int         `json:"location_search_quota_usage"`
 	LocationSearchConfig     QuotaConfig `json:"location_search_config"`
-	SearchQuotaUsage         int         `json:"search_quota_usage"`
-	SearchConfig             QuotaConfig `json:"search_config"`
+	SearchQuotaUsage         int         `json:"search_quota_usage"` // Always 0: the API does not return it
+	SearchConfig             QuotaConfig `json:"search_config"`      // Always empty, like SearchQuotaUsage
 }
 
 // QuotaConfig represents quota configuration for a specific operation type.

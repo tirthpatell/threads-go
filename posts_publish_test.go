@@ -176,6 +176,21 @@ func TestPublish_LiveButUnknownPost(t *testing.T) {
 	}
 }
 
+// TestPublish_ReplyIsFoundAmongReplies: /threads lists no replies, so the last
+// resort has to look at /replies too.
+func TestPublish_ReplyIsFoundAmongReplies(t *testing.T) {
+	api := publishAPI(map[string][]apiResponse{
+		"GET /c1":            {{200, `{"id":"c1","status":"FINISHED"}`}, {200, `{"id":"c1","status":"PUBLISHED"}`}},
+		publishRoute:         {{500, code10}},
+		"GET /12345/threads": {{200, `{"data":[{"id":"post","text":"hi","media_type":"TEXT_POST"}]}`}},
+		"GET /12345/replies": {{200, `{"data":[{"id":"reply","text":"hi","media_type":"TEXT_POST","is_reply":true,"replied_to":{"id":"9"}}]}`}},
+	})
+	post, err := createReplyTo9(testClient(t, api))
+	if err != nil || post.ID != "reply" {
+		t.Errorf("post = %+v, err = %v; want the reply", post, err)
+	}
+}
+
 // TestPublishError: PublishContainer can settle a publish that was interrupted,
 // for which the caller needs the container's ID.
 func TestPublishError(t *testing.T) {

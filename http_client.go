@@ -578,6 +578,9 @@ func truncateDetails(body []byte) string {
 	return strings.ToValidUTF8(string(body[:500]), "") + "..."
 }
 
+// errCodePermission is Meta's code for a missing permission.
+const errCodePermission = 10
+
 // isAuthErrorCode reports whether code is a well-known Meta/Threads top-level
 // auth error that should always map to AuthenticationError, regardless of HTTP
 // status. Meta returns 5xx for these on some endpoints (e.g. /debug_token).
@@ -616,7 +619,7 @@ func isRateLimitErrorCode(code int) bool {
 // IsAuthenticationError() short-circuit at the top of isRetryableError.
 func isNonRetryablePermanentErrorCode(code int) bool {
 	switch code {
-	case 10:
+	case errCodePermission:
 		// GraphMethodException — "Application does not have permission for
 		// this action". Meta returns this from /threads_publish for some
 		// app/permission configurations; per the API troubleshooting docs

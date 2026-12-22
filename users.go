@@ -117,7 +117,7 @@ func (c *Client) GetPublicProfilePosts(ctx context.Context, username string, opt
 	if err != nil {
 		return nil, err
 	}
-	return c.listPosts(ctx, "/profile_posts", url.Values{"username": {username}}, opts, PostExtendedFields, "public profile posts")
+	return c.listPosts(ctx, "/profile_posts", url.Values{"username": {username}}, opts, PublicPostFields, "public profile posts")
 }
 
 // cleanUsername removes surrounding space and a leading @, and refuses an

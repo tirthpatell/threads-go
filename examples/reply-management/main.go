@@ -287,6 +287,7 @@ func getConversation(client *threads.Client, postID string) {
 
 func moderateReplies(client *threads.Client, reply *threads.Post) {
 	fmt.Printf("  Testing reply moderation with reply: %s\n", reply.ID)
+	fmt.Println("  (Threads refuses to hide your own reply, so expect an error here)")
 
 	// Hide the reply
 	fmt.Println("\n🙈 Hiding reply...")

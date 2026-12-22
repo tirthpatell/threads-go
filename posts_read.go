@@ -6,9 +6,21 @@ import (
 	"net/url"
 )
 
-// GetPost retrieves a specific post by ID with all available fields
+// GetPost retrieves a specific post by ID with all available fields. For posts
+// of other users these are the PublicPostFields.
 func (c *Client) GetPost(ctx context.Context, postID PostID) (*Post, error) {
-	return c.getPostFields(ctx, postID, PostExtendedFields)
+	post, err := c.getPostFields(ctx, postID, PostExtendedFields)
+	if base := extractBaseError(err); base != nil && base.Code == errCodePermission {
+		return c.getPostFields(ctx, postID, PublicPostFields)
+	}
+	return post, err
+}
+
+// GetPostFields retrieves only the given fields of a post, for example "id" and
+// "text". While an app is in development mode, the API refuses some of the
+// fields that GetPost requests for posts of other users.
+func (c *Client) GetPostFields(ctx context.Context, postID PostID, fields []string) (*Post, error) {
+	return c.getPostFields(ctx, postID, fieldsOr(fields, PostExtendedFields))
 }
 
 func (c *Client) getPostFields(ctx context.Context, postID PostID, fields string) (*Post, error) {
@@ -50,7 +62,7 @@ func (c *Client) GetUserMentions(ctx context.Context, userID UserID, opts *Posts
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "Cannot retrieve mentions without user ID", "user_id")
 	}
-	return c.listPosts(ctx, fmt.Sprintf("/%s/mentions", userID), url.Values{}, opts, PostExtendedFields, "mentions response")
+	return c.listPosts(ctx, fmt.Sprintf("/%s/mentions", userID), url.Values{}, opts, PublicPostFields, "mentions response")
 }
 
 // listPosts retrieves one page of posts. params holds what the endpoint needs

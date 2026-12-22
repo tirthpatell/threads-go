@@ -144,6 +144,7 @@ imagePost, err := client.CreateImagePost(ctx, &threads.ImagePostContent{
 
 // Get posts
 post, err := client.GetPost(ctx, threads.PostID("123"))
+post, err = client.GetPostFields(ctx, threads.PostID("123"), []string{"id", "text"}) // only some fields
 posts, err := client.GetUserPosts(ctx, threads.UserID("456"), &threads.PaginationOptions{Limit: 25})
 
 // Delete post

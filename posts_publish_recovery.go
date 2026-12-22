@@ -202,10 +202,7 @@ func (c *Client) tryRecoverPublishedPost(
 			}
 		}
 
-		posts, err := c.GetUserPostsWithOptions(ctx, UserID(userID), &PostsOptions{
-			Limit: 25,
-			Since: sinceTS,
-		})
+		posts, err := c.recentPosts(ctx, UserID(userID), sinceTS)
 		if err != nil {
 			if contextDone(ctx) {
 				return nil, fmt.Errorf("recovery: failed to list recent posts: %w", err)
@@ -218,13 +215,13 @@ func (c *Client) tryRecoverPublishedPost(
 		// be guessing; better to surface the original publish error.
 		var found *Post
 		ambiguous := false
-		for i := range posts.Data {
-			if match(&posts.Data[i]) {
+		for i := range posts {
+			if match(&posts[i]) {
 				if found != nil {
 					ambiguous = true
 					break
 				}
-				found = &posts.Data[i]
+				found = &posts[i]
 			}
 		}
 		if ambiguous {
@@ -237,6 +234,22 @@ func (c *Client) tryRecoverPublishedPost(
 	}
 
 	return nil, errPublishedPostUnknown
+}
+
+// recentPosts lists the user's posts and replies since a Unix timestamp. The API
+// keeps them apart: /threads has no replies.
+func (c *Client) recentPosts(ctx context.Context, userID UserID, since int64) ([]Post, error) {
+	opts := &PostsOptions{Limit: 25, Since: since}
+	posts, err := c.GetUserPostsWithOptions(ctx, userID, opts)
+	if err != nil {
+		return nil, err
+	}
+	// Without the permission for replies, the posts are still worth a look
+	replies, err := c.GetUserReplies(ctx, userID, opts)
+	if err != nil {
+		return posts.Data, nil
+	}
+	return append(posts.Data, replies.Data...), nil
 }
 
 // waitForContainerPublished polls the container's status endpoint until it

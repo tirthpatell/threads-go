@@ -33,6 +33,20 @@ func TestPost_TaggedLocation(t *testing.T) {
 	}
 }
 
+// TestPollFieldsAreRequested: without its subfields a poll comes back without votes.
+func TestPollFieldsAreRequested(t *testing.T) {
+	for name, fields := range map[string]string{"PostExtendedFields": PostExtendedFields, "PublicPostFields": PublicPostFields, "ReplyFields": ReplyFields} {
+		if !strings.Contains(fields, "poll_attachment{") || !strings.Contains(fields, "total_votes") {
+			t.Errorf("%s requests no poll results: %s", name, fields)
+		}
+	}
+	var post Post
+	err := json.Unmarshal([]byte(`{"id":"1","poll_attachment":{"option_a":"one","option_b":"two","option_a_votes_percentage":0.25,"option_b_votes_percentage":0.75,"total_votes":4,"expiration_timestamp":"2026-12-22T23:00:00+0000"}}`), &post)
+	if err != nil || post.PollAttachment.TotalVotes != 4 || post.PollAttachment.OptionBVotesPercentage != 0.75 || post.PollAttachment.ExpirationTimestamp.IsZero() {
+		t.Errorf("poll = %+v, err = %v", post.PollAttachment, err)
+	}
+}
+
 func TestInsights_NestedValues(t *testing.T) {
 	client := testClient(t, jsonHandler(200, `{"data":[
 		{"name":"follower_demographics","period":"lifetime","total_value":{"breakdowns":[
@@ -296,6 +310,44 @@ func TestDeleteWithConfirmation_OtherOwner(t *testing.T) {
 	_, err := testClient(t, api).DeletePostWithConfirmation(context.Background(), "1", func(*Post) bool { return true })
 	if !IsAuthenticationError(err) || api.count("DELETE /1") != 0 {
 		t.Errorf("err = %v, requests = %v; want a refusal", err, api.calls)
+	}
+}
+
+// TestOtherUsersPosts: the API refuses allowlisted_country_codes with code 10 for
+// posts of other users, and with it the whole request.
+func TestOtherUsersPosts(t *testing.T) {
+	var requests []string
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		if strings.Contains(r.URL.Query().Get("fields"), "allowlisted_country_codes") {
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte(code10))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"1","data":[{"id":"1"}]}`))
+	}))
+	ctx := context.Background()
+
+	if post, err := client.GetPost(ctx, "1"); err != nil || post.ID != "1" {
+		t.Errorf("GetPost = %+v, %v", post, err)
+	}
+	if len(requests) != 2 {
+		t.Errorf("requests = %v, want one more without the refused field", requests)
+	}
+	if _, err := client.GetPublicProfilePosts(ctx, "meta", nil); err != nil {
+		t.Errorf("GetPublicProfilePosts: %v", err)
+	}
+	if _, err := client.GetUserMentions(ctx, "12345", nil); err != nil {
+		t.Errorf("GetUserMentions: %v", err)
+	}
+	if _, err := client.KeywordSearch(ctx, "go", nil); err != nil {
+		t.Errorf("KeywordSearch: %v", err)
+	}
+	if _, err := client.GetPostFields(ctx, "1", []string{"id"}); err != nil {
+		t.Errorf("GetPostFields: %v", err)
+	}
+	if len(requests) != 6 {
+		t.Errorf("requests = %v, want one each", requests)
 	}
 }
 

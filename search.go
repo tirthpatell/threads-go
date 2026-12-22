@@ -15,7 +15,7 @@ func (c *Client) KeywordSearch(ctx context.Context, query string, opts *SearchOp
 	// Build query parameters according to API documentation
 	params := url.Values{
 		"q":      {query},
-		"fields": {PostExtendedFields}, // Use PostExtendedFields for comprehensive search results
+		"fields": {PublicPostFields},
 	}
 
 	// Add search options if provided
@@ -47,7 +47,7 @@ func (c *Client) KeywordSearch(ctx context.Context, query string, opts *SearchOp
 		}
 		setPaging(params, opts.Limit, opts.Before, opts.After)
 		setTimeRange(params, opts.Since, opts.Until)
-		params.Set("fields", fieldsOr(opts.Fields, PostExtendedFields))
+		params.Set("fields", fieldsOr(opts.Fields, PublicPostFields))
 	}
 
 	var posts PostsResponse
