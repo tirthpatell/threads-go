@@ -18,8 +18,12 @@ func (c *Client) ValidateTextPostContent(content *TextPostContent) error {
 		return err
 	}
 
-	// Validate link count (including link_attachment)
-	if err := validator.ValidateLinkCount(content.Text, content.LinkAttachment); err != nil {
+	// Validate link count (including the attached link)
+	link := content.LinkAttachment
+	if link == "" && content.TextAttachment != nil {
+		link = content.TextAttachment.LinkAttachmentURL
+	}
+	if err := validator.ValidateLinkCount(content.Text, link); err != nil {
 		return err
 	}
 

@@ -121,10 +121,11 @@ func (b *ContainerBuilder) SetPollAttachment(poll *PollAttachment) *ContainerBui
 	return b
 }
 
-// SetAllowlistedCountryCodes sets geo-gating country codes
+// SetAllowlistedCountryCodes sets geo-gating country codes. They are sent as
+// one comma-separated value: of a repeated parameter the API reads only the last.
 func (b *ContainerBuilder) SetAllowlistedCountryCodes(codes []string) *ContainerBuilder {
-	for _, code := range codes {
-		b.params.Add("allowlisted_country_codes", code)
+	if len(codes) > 0 {
+		b.params.Set("allowlisted_country_codes", strings.ToUpper(strings.Join(codes, ",")))
 	}
 	return b
 }
@@ -209,7 +210,7 @@ func (b *ContainerBuilder) SetTextAttachment(textAttachment *TextAttachment) *Co
 
 // SetGIFAttachment adds a GIF attachment to the post
 // Can only be used with TEXT-only posts (not with image, video, or carousel posts)
-// Supported providers: TENOR (deprecated, sunset March 31, 2026) and GIPHY
+// GIPHY is the only provider Threads supports
 func (b *ContainerBuilder) SetGIFAttachment(gifAttachment *GIFAttachment) *ContainerBuilder {
 	if gifAttachment != nil {
 		attachmentJSON, err := json.Marshal(gifAttachment)
@@ -264,7 +265,22 @@ func (b *ContainerBuilder) SetIsMadeWithAI(isMadeWithAI bool) *ContainerBuilder 
 	return b
 }
 
-// Build returns the built parameters
+// SetShareToInstagram also shares the post as a Story on the linked Instagram
+// account, optionally in dark mode. It needs the threads_share_to_instagram
+// scope, and the API refuses the container if no account is linked.
+func (b *ContainerBuilder) SetShareToInstagram(share, darkMode bool) *ContainerBuilder {
+	b.params.Del("crossreshare_to_ig")
+	b.params.Del("crossreshare_to_ig_dark_mode")
+	if share {
+		b.params.Set("crossreshare_to_ig", "true")
+		if darkMode {
+			b.params.Set("crossreshare_to_ig_dark_mode", "true")
+		}
+	}
+	return b
+}
+
+// Build returns the built parameters, for example for Client.CreateContainer
 func (b *ContainerBuilder) Build() url.Values {
 	return b.params
 }

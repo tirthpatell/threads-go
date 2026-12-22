@@ -12,6 +12,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -64,37 +65,30 @@ func (l *SimpleLogger) Error(msg string, fields ...any) {
 	fmt.Println()
 }
 
-// FileTokenStorage implements persistent token storage using a JSON file
+// FileTokenStorage implements persistent token storage using a JSON file. Set it
+// as Config.TokenStorage to keep the token across restarts.
 type FileTokenStorage struct {
 	filepath string
 }
 
 func (f *FileTokenStorage) Store(token *threads.TokenInfo) error {
-	// In a real application, you would use proper JSON marshaling
-	// and secure file permissions (0600)
-	content := fmt.Sprintf(`{
-	"access_token": "%s",
-	"token_type": "%s",
-	"expires_at": "%s",
-	"user_id": "%s",
-	"created_at": "%s"
-}`, token.AccessToken, token.TokenType,
-		token.ExpiresAt.Format(time.RFC3339),
-		token.UserID,
-		token.CreatedAt.Format(time.RFC3339))
-
-	return os.WriteFile(f.filepath, []byte(content), 0600)
+	content, err := json.Marshal(token)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(f.filepath, content, 0600)
 }
 
 func (f *FileTokenStorage) Load() (*threads.TokenInfo, error) {
-	// In a real application, you would use proper JSON unmarshalling
-	// This is simplified for demonstration purposes
-	if _, err := os.Stat(f.filepath); os.IsNotExist(err) {
-		return nil, fmt.Errorf("token file does not exist")
+	content, err := os.ReadFile(f.filepath)
+	if err != nil {
+		return nil, err
 	}
-
-	// For this example, we'll return an error to demonstrate the flow
-	return nil, fmt.Errorf("token loading not implemented in this example")
+	var token threads.TokenInfo
+	if err := json.Unmarshal(content, &token); err != nil {
+		return nil, err
+	}
+	return &token, nil
 }
 
 func (f *FileTokenStorage) Delete() error {
@@ -128,11 +122,11 @@ func main() {
 				"threads_content_publish",
 				"threads_manage_insights",
 				"threads_manage_replies",
+				"threads_read_replies",
 			},
 			HTTPTimeout:  30 * time.Second,
 			Logger:       &SimpleLogger{},
 			TokenStorage: &FileTokenStorage{filepath: "token.json"},
-			Debug:        true,
 		}
 
 		client, err = threads.NewClient(config)
@@ -154,6 +148,7 @@ func main() {
 		"threads_content_publish",
 		"threads_manage_insights",
 		"threads_manage_replies",
+		"threads_read_replies",
 	}
 
 	authURL, expectedState, err := client.GetAuthURL(scopes)
@@ -270,7 +265,8 @@ func main() {
 	fmt.Println(" Authentication example completed successfully!")
 	fmt.Println()
 	fmt.Println(" Next steps:")
-	fmt.Println("   - Your token is now stored and ready to use")
+	fmt.Println("   - Keep this token secret. The other examples read it from the environment:")
+	fmt.Printf("       export THREADS_ACCESS_TOKEN=%s\n", client.GetAccessToken())
 	fmt.Println("   - Check out other examples for post creation, user management, etc.")
 	fmt.Println("   - The client will automatically refresh tokens when needed")
 }

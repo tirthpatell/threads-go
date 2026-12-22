@@ -12,7 +12,7 @@
 //	client, err := threads.NewClientWithToken("your-access-token", &threads.Config{
 //		ClientID:     "your-client-id",
 //		ClientSecret: "your-client-secret",
-//		RedirectURI:  "your-redirect-uri",
+//		RedirectURI:  "https://yourapp.com/callback",
 //	})
 //	if err != nil {
 //		log.Fatal(err)
@@ -28,7 +28,7 @@
 //	config := &threads.Config{
 //		ClientID:     "your-client-id",
 //		ClientSecret: "your-client-secret",
-//		RedirectURI:  "your-redirect-uri",
+//		RedirectURI:  "https://yourapp.com/callback",
 //		Scopes:       []string{"threads_basic", "threads_content_publish"},
 //	}
 //
@@ -42,7 +42,7 @@
 //	// Direct user to authURL. On the callback, exchange the code AND verify state:
 //	err = client.ExchangeCodeForToken(ctx, code, state, receivedState)
 //
-// For complete API documentation: https://developers.facebook.com/docs/threads
+// For complete API documentation: https://developers.facebook.com/documentation/threads
 package threads
 
 import (
@@ -83,7 +83,36 @@ type Client struct {
 	tokenInfo    *TokenInfo
 	tokenStorage TokenStorage
 	mu           sync.RWMutex // Protects token-related fields
+
+	refresh refreshState
 }
+
+// refreshState coordinates the token refreshes of EnsureValidToken. Whoever
+// holds the one slot of sem refreshes; the other fields belong to the holder.
+type refreshState struct {
+	sem        chan struct{}
+	failedFor  string // Token of the last failed refresh
+	failedAt   time.Time
+	retryAfter time.Duration
+	err        error
+}
+
+const (
+	// tokenRefreshWindow is how long before its expiry a token is refreshed
+	tokenRefreshWindow = time.Hour
+	// tokenRefreshTimeout limits the refresh of a token that still works, retries
+	// included
+	tokenRefreshTimeout = 2 * time.Minute
+	// tokenRefreshMaxWait is how long a request waits for that refresh
+	tokenRefreshMaxWait = 10 * time.Second
+	// tokenRefreshRefusedDelay is the wait before the next refresh of a token
+	// that still works, after the API refused one
+	tokenRefreshRefusedDelay = 5 * time.Minute
+	// tokenRefreshFailedDelay is the same after any other failure
+	tokenRefreshFailedDelay = 30 * time.Second
+	// longLivedTokenLifetime is assumed when the API gives no expiry
+	longLivedTokenLifetime = 60 * 24 * time.Hour
+)
 
 // getState returns the client's current configuration together with the
 // transport snapshot it was installed with. The returned value is owned by the
@@ -116,7 +145,9 @@ type Config struct {
 	// Must be a valid HTTP or HTTPS URL.
 	RedirectURI string
 
-	// Scopes defines the permissions your app is requesting (required).
+	// Scopes defines the permissions your app is requesting (optional).
+	// Default: basic, content_publish, manage_insights, manage_replies and
+	// read_replies.
 	// Available scopes include:
 	// - threads_basic: Basic profile access
 	// - threads_content_publish: Create and publish posts
@@ -128,10 +159,11 @@ type Config struct {
 	// - threads_delete: Delete posts
 	// - threads_location_tagging: Location services
 	// - threads_profile_discovery: Public profile lookup
+	// - threads_share_to_instagram: Share posts to Instagram Stories
 	Scopes []string
 
 	// HTTPTimeout sets the timeout for HTTP requests (optional).
-	// Default: 30 seconds. Set to 0 for no timeout (not recommended).
+	// Default: 30 seconds, also when set to 0. For no timeout, set HTTPClient.
 	HTTPTimeout time.Duration
 
 	// HTTPClient is the HTTP client used for every request, including the
@@ -143,7 +175,8 @@ type Config struct {
 	HTTPClient *http.Client
 
 	// RetryConfig configures retry behavior for failed requests (optional).
-	// If nil, default retry configuration will be used.
+	// If nil, default retry configuration will be used. Delays and factor left
+	// at 0 get their defaults, so &RetryConfig{} turns retries off.
 	RetryConfig *RetryConfig
 
 	// MaxResponseBodySize is the maximum number of response-body bytes retained
@@ -176,26 +209,35 @@ type Config struct {
 	// Default: "threads-go/<version>". Customize this to identify your application.
 	UserAgent string
 
-	// Debug enables debug mode with verbose logging (optional).
-	// Default: false. When true, detailed request/response information
-	// will be logged if a Logger is provided.
+	// Debug has no effect in the library, which sends every message to Logger
+	// and leaves filtering by level to it (optional). Your own code can read it,
+	// for example to pick the level.
 	Debug bool
 
-	// ContainerPollInterval is how long the Create*Post methods wait between
+	// ContainerPollInterval is how long the publishing methods wait between
 	// checks of a new container's status before publishing it (optional).
 	// Default: 0, which means DefaultContainerPollInterval (1 second).
 	// Image and text containers are often ready in less than a second, so a
 	// shorter interval publishes those posts sooner at the cost of a few more
 	// status requests. Whatever the interval, the methods stop checking after
-	// about 30 seconds. Allowed values: 100 milliseconds to 1 second.
+	// ContainerPollTimeout. Allowed values: 100 milliseconds to 1 second, or to
+	// 1 minute when ContainerPollTimeout is longer than its default.
 	ContainerPollInterval time.Duration
+
+	// ContainerPollTimeout is how long the publishing methods wait for a new
+	// container before they return a ContainerTimeoutError (optional).
+	// Default: 0, which means about 30 seconds. Long videos can take several
+	// minutes; Meta recommends checking once a minute for up to 5 minutes.
+	// The time the checks themselves take comes on top.
+	ContainerPollTimeout time.Duration
 
 	// SkipPostFetch skips fetching a post again after publishing it (optional).
 	// Default: false. By default every method that publishes a post (the
-	// Create*Post methods, CreateQuotePost, CreateReply, ReplyToPost and
-	// RepostPost) fetches the new post with GetPost and returns it. When
-	// true, they return a Post holding only the ID instead, which saves one
-	// request per post.
+	// Create*Post methods, PublishContainer, CreateQuotePost, CreateReply,
+	// ReplyToPost and RepostPost) fetches the new post with GetPost and returns
+	// it, or a PostFetchError if only that fetch failed. When true, they return
+	// a Post holding only what the publish response says, the ID and
+	// ShareToInstagramStatus, which saves one request per post.
 	SkipPostFetch bool
 }
 
@@ -217,6 +259,33 @@ type RetryConfig struct {
 	// BackoffFactor is the multiplier for exponential backoff (default: 2.0).
 	// Each retry delay is calculated as: min(InitialDelay * BackoffFactor^attempt, MaxDelay)
 	BackoffFactor float64
+}
+
+// withDefaults returns a copy of r with the default for every unset delay and
+// factor, or the default configuration if r is nil. MaxRetries is kept, as 0
+// means no retries.
+func (r *RetryConfig) withDefaults() *RetryConfig {
+	defaults := defaultRetryConfig()
+	if r == nil {
+		return &defaults
+	}
+	filled := *r
+	if filled.MaxDelay == 0 {
+		filled.MaxDelay = defaults.MaxDelay
+		if filled.InitialDelay > filled.MaxDelay {
+			filled.MaxDelay = filled.InitialDelay
+		}
+	}
+	if filled.InitialDelay == 0 {
+		filled.InitialDelay = defaults.InitialDelay
+		if filled.InitialDelay > filled.MaxDelay && filled.MaxDelay > 0 {
+			filled.InitialDelay = filled.MaxDelay
+		}
+	}
+	if filled.BackoffFactor == 0 {
+		filled.BackoffFactor = defaults.BackoffFactor
+	}
+	return &filled
 }
 
 // Logger interface for structured logging.
@@ -273,19 +342,31 @@ func (t *TokenInfo) normalized() *TokenInfo {
 	return &c
 }
 
-// MemoryTokenStorage provides in-memory token storage (default)
+// expiresWithin reports whether the token is expired d from now. A nil token
+// counts as expired.
+func (t *TokenInfo) expiresWithin(d time.Duration) bool {
+	return t == nil || time.Now().Add(d).After(t.ExpiresAt)
+}
+
+// MemoryTokenStorage provides in-memory token storage (default).
+// It is safe for concurrent use.
 type MemoryTokenStorage struct {
+	mu    sync.RWMutex
 	token *TokenInfo
 }
 
 // Store saves the token in memory
 func (m *MemoryTokenStorage) Store(token *TokenInfo) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.token = token
 	return nil
 }
 
 // Load retrieves the token from memory
 func (m *MemoryTokenStorage) Load() (*TokenInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.token == nil {
 		return nil, NewAuthenticationError(401, "No token stored", "Token not found in memory storage")
 	}
@@ -294,6 +375,8 @@ func (m *MemoryTokenStorage) Load() (*TokenInfo, error) {
 
 // Delete removes the token from memory
 func (m *MemoryTokenStorage) Delete() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.token = nil
 	return nil
 }
@@ -428,24 +511,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("at least one scope is required")
 	}
 
-	// Validate scopes
-	validScopes := map[string]bool{
-		"threads_basic":             true,
-		"threads_content_publish":   true,
-		"threads_manage_insights":   true,
-		"threads_manage_replies":    true,
-		"threads_read_replies":      true,
-		"threads_manage_mentions":   true,
-		"threads_keyword_search":    true,
-		"threads_delete":            true,
-		"threads_location_tagging":  true,
-		"threads_profile_discovery": true,
-	}
-
-	for _, scope := range c.Scopes {
-		if !validScopes[scope] {
-			return fmt.Errorf("invalid scope: %s", scope)
-		}
+	if err := validateScopes(c.Scopes); err != nil {
+		return err
 	}
 
 	if c.HTTPTimeout <= 0 {
@@ -456,11 +523,22 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("MaxResponseBodySize must not be negative")
 	}
 
+	if c.ContainerPollTimeout < 0 {
+		return fmt.Errorf("ContainerPollTimeout must not be negative")
+	}
+
 	// Zero means the default interval, so only a set value is checked
+	maxInterval := maxContainerPollInterval
+	if c.ContainerPollTimeout > containerPollTimeout {
+		maxInterval = maxLongContainerPollInterval
+	}
+	if c.ContainerPollTimeout > 0 && c.ContainerPollInterval > c.ContainerPollTimeout {
+		return fmt.Errorf("ContainerPollInterval must not be longer than ContainerPollTimeout")
+	}
 	if c.ContainerPollInterval != 0 &&
-		(c.ContainerPollInterval < minContainerPollInterval || c.ContainerPollInterval > maxContainerPollInterval) {
+		(c.ContainerPollInterval < minContainerPollInterval || c.ContainerPollInterval > maxInterval) {
 		return fmt.Errorf("ContainerPollInterval must be between %s and %s, or 0 for the default",
-			minContainerPollInterval, maxContainerPollInterval)
+			minContainerPollInterval, maxInterval)
 	}
 
 	if c.RetryConfig != nil {
@@ -526,14 +604,7 @@ func (c *Config) SetDefaults() {
 		c.MaxResponseBodySize = DefaultMaxResponseBodySize
 	}
 
-	if c.RetryConfig == nil {
-		c.RetryConfig = &RetryConfig{
-			MaxRetries:    3,
-			InitialDelay:  1 * time.Second,
-			MaxDelay:      30 * time.Second,
-			BackoffFactor: 2.0,
-		}
-	}
+	c.RetryConfig = c.RetryConfig.withDefaults()
 
 	if c.BaseURL == "" {
 		c.BaseURL = "https://graph.threads.net"
@@ -584,11 +655,12 @@ func NewClient(config *Config) (*Client, error) {
 		httpClient:   httpClient,
 		rateLimiter:  rateLimiter,
 		tokenStorage: tokenStorage,
+		refresh:      refreshState{sem: make(chan struct{}, 1)},
 	}
 	client.state.Store(&clientState{config: config, http: httpClient.configSnapshot()})
 
 	// Try to load existing token from storage
-	if tokenInfo, err := tokenStorage.Load(); err == nil {
+	if tokenInfo, err := tokenStorage.Load(); err == nil && tokenInfo != nil {
 		stored := tokenInfo.normalized()
 		client.tokenInfo = stored
 		client.accessToken = stored.AccessToken
@@ -621,17 +693,11 @@ func NewClientWithToken(accessToken string, config *Config) (*Client, error) {
 		return nil, fmt.Errorf("failed to create client: %w", err)
 	}
 
-	// Set a temporary token to enable the debug call
-	tempTokenInfo := &TokenInfo{
-		AccessToken: accessToken,
-		TokenType:   TokenTypeBearer,
-		ExpiresAt:   time.Now().Add(time.Hour), // Temporary, will be updated
-		CreatedAt:   time.Now(),
-	}
-
-	if err := client.SetTokenInfo(tempTokenInfo); err != nil {
-		return nil, fmt.Errorf("failed to set temporary token: %w", err)
-	}
+	// The debug call needs a token. Keep this one out of the token storage, which
+	// may hold a good token, until the API has accepted it.
+	client.mu.Lock()
+	client.accessToken = accessToken
+	client.mu.Unlock()
 
 	// Validate and get accurate token information via debug_token. If that
 	// endpoint fails (graph.threads.net returns HTTP 500 for valid tokens on
@@ -667,7 +733,7 @@ func NewClientWithToken(accessToken string, config *Config) (*Client, error) {
 	if err := client.SetTokenInfo(&TokenInfo{
 		AccessToken: accessToken,
 		TokenType:   TokenTypeBearer,
-		ExpiresAt:   time.Now().Add(60 * 24 * time.Hour),
+		ExpiresAt:   time.Now().Add(longLivedTokenLifetime),
 		UserID:      me.ID,
 		CreatedAt:   time.Now(),
 	}); err != nil {
@@ -683,10 +749,14 @@ func (c *Client) SetTokenInfo(tokenInfo *TokenInfo) error {
 		return fmt.Errorf("tokenInfo cannot be nil")
 	}
 
-	stored := tokenInfo.normalized()
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.setTokenLocked(tokenInfo)
+}
+
+// setTokenLocked is SetTokenInfo for callers that hold c.mu.
+func (c *Client) setTokenLocked(tokenInfo *TokenInfo) error {
+	stored := tokenInfo.normalized()
 
 	c.tokenInfo = stored
 	c.accessToken = stored.AccessToken
@@ -726,11 +796,7 @@ func (c *Client) IsTokenExpired() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if c.tokenInfo == nil {
-		return true
-	}
-
-	return time.Now().After(c.tokenInfo.ExpiresAt)
+	return c.tokenInfo.expiresWithin(0)
 }
 
 // IsTokenExpiringSoon returns true if the token expires within the given duration
@@ -738,11 +804,7 @@ func (c *Client) IsTokenExpiringSoon(within time.Duration) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if c.tokenInfo == nil {
-		return true
-	}
-
-	return time.Now().Add(within).After(c.tokenInfo.ExpiresAt)
+	return c.tokenInfo.expiresWithin(within)
 }
 
 // ValidateToken validates the current token by making a test API call
@@ -763,21 +825,145 @@ func (c *Client) ValidateToken() error {
 	return err
 }
 
-// EnsureValidToken ensures the client has a valid, non-expired token
-// It will attempt to refresh the token if it's expired or expiring soon
+// EnsureValidToken ensures the client has a valid, non-expired token.
+// It tries to refresh a token that is expired or expires within an hour. A
+// failed refresh is an error only when the token has expired: short-lived
+// tokens cannot be refreshed, and work until they expire.
+//
+// The refresh of a token that still works can finish in the background, after
+// this method has returned. A program that exits soon after its requests should
+// call RefreshToken itself.
 func (c *Client) EnsureValidToken(ctx context.Context) error {
 	if !c.IsAuthenticated() {
 		return NewAuthenticationError(401, "No token available", "Client is not authenticated")
 	}
 
-	// If token is expired or expiring within 1 hour, try to refresh
-	if c.IsTokenExpired() || c.IsTokenExpiringSoon(time.Hour) {
-		if err := c.RefreshToken(ctx); err != nil {
-			return fmt.Errorf("failed to refresh token: %w", err)
+	if !c.IsTokenExpiringSoon(tokenRefreshWindow) {
+		return nil
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// One refresh runs at a time. The other callers wait for it only if their
+	// token no longer works.
+	waitingSince := time.Now()
+	select {
+	case c.refresh.sem <- struct{}{}:
+	default:
+		if !c.IsTokenExpired() {
+			return nil
+		}
+		select {
+		case c.refresh.sem <- struct{}{}:
+		case <-ctx.Done():
+			return fmt.Errorf("failed to refresh token: %w", ctx.Err())
 		}
 	}
 
+	token := c.currentToken()
+	if token.AccessToken != "" && !token.expiresWithin(0) {
+		return c.refreshInTime(ctx, token)
+	}
+	defer func() { <-c.refresh.sem }()
+
+	if c.refresh.failedFor == token.AccessToken && c.refresh.failedAt.After(waitingSince) {
+		return c.refresh.err // Failed while waiting
+	}
+	err := c.RefreshToken(ctx)
+	if err == nil {
+		return c.requireToken()
+	}
+	err = fmt.Errorf("failed to refresh token: %w", err)
+	if !contextDone(ctx) {
+		c.refresh.failed(token, err)
+	}
+	return err
+}
+
+// refreshInTime refreshes a token that still works, if it is due. The caller
+// holds the refresh slot, which this method releases.
+//
+// A token that misses its refresh is lost, so the refresh does not depend on the
+// caller: it goes on when ctx ends. The caller waits for it no longer than
+// tokenRefreshMaxWait or half of the time ctx has left, and then uses the token
+// it has.
+func (c *Client) refreshInTime(ctx context.Context, token TokenInfo) error {
+	recentlyFailed := c.refresh.failedFor == token.AccessToken && time.Since(c.refresh.failedAt) < c.refresh.retryAfter
+	if recentlyFailed || !token.expiresWithin(tokenRefreshWindow) {
+		<-c.refresh.sem
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { <-c.refresh.sem }()
+
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tokenRefreshTimeout)
+		defer cancel()
+		err := c.refreshRecovered(refreshCtx)
+		if err == nil {
+			return
+		}
+		c.refresh.failed(token, fmt.Errorf("failed to refresh token: %w", err))
+		if logger := c.getConfig().Logger; logger != nil {
+			logger.Warn("Could not refresh the token, using it until it expires",
+				"expires_at", token.ExpiresAt, "error", err.Error())
+		}
+	}()
+
+	wait := tokenRefreshMaxWait
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)/2 < wait {
+		wait = time.Until(deadline) / 2
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+		return fmt.Errorf("failed to refresh token: %w", ctx.Err())
+	}
+	if c.IsAuthenticated() && c.IsTokenExpired() {
+		return c.EnsureValidToken(ctx) // Expired meanwhile, so wait for a new one
+	}
+	return c.requireToken()
+}
+
+// refreshRecovered is RefreshToken for a goroutine of the library. A panic of the
+// caller's TokenStorage, Logger or transport, which nothing else could recover
+// there, becomes an error.
+func (c *Client) refreshRecovered(ctx context.Context) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return c.RefreshToken(ctx)
+}
+
+// requireToken returns an error if the token was cleared during its refresh.
+func (c *Client) requireToken() error {
+	if !c.IsAuthenticated() {
+		return NewAuthenticationError(401, "No token available", "The token was cleared during its refresh")
+	}
 	return nil
+}
+
+// failed remembers a failed refresh of token, for half of the time the token has
+// left at most, so that there is always another attempt.
+func (r *refreshState) failed(token TokenInfo, err error) {
+	r.failedFor, r.failedAt, r.err = token.AccessToken, time.Now(), err
+	r.retryAfter = tokenRefreshFailedDelay
+	status := httpStatusOf(err)
+	if IsAuthenticationError(err) || (status >= 400 && status < 500 && !IsRateLimitError(err) && !IsTransientError(err)) {
+		r.retryAfter = tokenRefreshRefusedDelay
+	}
+	if left := time.Until(token.ExpiresAt); r.retryAfter > left/2 {
+		r.retryAfter = left / 2
+	}
 }
 
 // ClearToken removes the current token from the client and storage
@@ -804,7 +990,8 @@ func (c *Client) GetConfig() *Config {
 
 // UpdateConfig updates the client configuration with validation. Future HTTP
 // requests use the new transport settings; requests already in flight retain
-// the configuration snapshot with which they started.
+// the configuration snapshot with which they started. TokenStorage is the
+// exception: the client keeps the one it was created with.
 func (c *Client) UpdateConfig(newConfig *Config) error {
 	if newConfig == nil {
 		return fmt.Errorf("config cannot be nil")
@@ -829,8 +1016,9 @@ func (c *Client) UpdateConfig(newConfig *Config) error {
 	return nil
 }
 
-// Clone creates a new client instance with the same configuration
-// but separate token storage and state
+// Clone creates a new client instance with the same configuration and its own
+// state. Tokens in the default memory storage are not copied; a configured
+// TokenStorage is shared by both clients.
 func (c *Client) Clone() (*Client, error) {
 	config := c.GetConfig()
 	return NewClient(config)

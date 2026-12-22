@@ -321,7 +321,8 @@ func TestValidatePostOwnership_GetMeContextErrorIsKept(t *testing.T) {
 			<-r.Context().Done()
 			return
 		}
-		_, _ = w.Write([]byte(`{"id":"post_1","username":"me","owner":{"id":"12345"}}`))
+		// No owner, so the check needs the user's profile
+		_, _ = w.Write([]byte(`{"id":"post_1","username":"me"}`))
 	}
 
 	client := testClient(t, http.HandlerFunc(handler))

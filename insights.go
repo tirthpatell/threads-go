@@ -2,7 +2,6 @@ package threads
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -33,8 +32,8 @@ const (
 type AccountInsightMetric string
 
 const (
-	// AccountInsightViews represents the total views across all account posts.
-	// Note: This metric is noted as "in development" in the API documentation.
+	// AccountInsightViews represents the number of times the profile was viewed,
+	// returned as a time series in Insight.Values
 	AccountInsightViews AccountInsightMetric = "views"
 	// AccountInsightLikes represents the total likes across all account posts
 	AccountInsightLikes AccountInsightMetric = "likes"
@@ -44,11 +43,14 @@ const (
 	AccountInsightReposts AccountInsightMetric = "reposts"
 	// AccountInsightQuotes represents the total quotes across all account posts
 	AccountInsightQuotes AccountInsightMetric = "quotes"
-	// AccountInsightClicks represents the total clicks across all account posts
+	// AccountInsightClicks represents the clicks on links in all account posts,
+	// returned per URL in Insight.LinkTotalValues
 	AccountInsightClicks AccountInsightMetric = "clicks"
 	// AccountInsightFollowersCount represents the account's follower count
 	AccountInsightFollowersCount AccountInsightMetric = "followers_count"
-	// AccountInsightFollowerDemographics represents the demographic breakdown of followers
+	// AccountInsightFollowerDemographics represents the demographic breakdown of
+	// followers, returned in TotalValue.Breakdowns. Needs at least 100 followers,
+	// and GetAccountInsightsWithOptions with a Breakdown.
 	AccountInsightFollowerDemographics AccountInsightMetric = "follower_demographics"
 )
 
@@ -96,11 +98,11 @@ type AccountInsightsOptions struct {
 	Period    InsightPeriod          `json:"period,omitempty"`
 	Since     *time.Time             `json:"since,omitempty"`
 	Until     *time.Time             `json:"until,omitempty"`
-	Breakdown string                 `json:"breakdown,omitempty"` // For follower_demographics: country, city, age, or gender
+	Breakdown string                 `json:"breakdown,omitempty"` // Required for follower_demographics: country, city, age, or gender
 }
 
 // GetPostInsights retrieves insights for a specific post.
-// For insights API documentation, see: https://developers.facebook.com/docs/threads/insights
+// For insights API documentation, see: https://developers.facebook.com/documentation/threads/insights
 func (c *Client) GetPostInsights(ctx context.Context, postID PostID, metrics []string) (*InsightsResponse, error) {
 	if !postID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyPostID, "postID cannot be empty", "postID")
@@ -129,17 +131,11 @@ func (c *Client) GetPostInsights(ctx context.Context, postID PostID, metrics []s
 	params.Set("metric", strings.Join(validMetrics, ","))
 
 	path := fmt.Sprintf("/%s/insights", postID.String())
-	response, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var insights InsightsResponse
+	if err := c.getJSON(ctx, path, params, &insights, "post insights response"); err != nil {
 		return nil, fmt.Errorf("failed to get post insights: %w", err)
 	}
-
-	var insightsResponse InsightsResponse
-	if err := json.Unmarshal(response.Body, &insightsResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode insights response: %w", err)
-	}
-
-	return &insightsResponse, nil
+	return &insights, nil
 }
 
 // GetPostInsightsWithOptions retrieves insights for a specific post with advanced options
@@ -198,20 +194,16 @@ func (c *Client) GetPostInsightsWithOptions(ctx context.Context, postID PostID, 
 	}
 
 	path := fmt.Sprintf("/%s/insights", postID.String())
-	response, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var insights InsightsResponse
+	if err := c.getJSON(ctx, path, params, &insights, "post insights response"); err != nil {
 		return nil, fmt.Errorf("failed to get post insights: %w", err)
 	}
-
-	var insightsResponse InsightsResponse
-	if err := json.Unmarshal(response.Body, &insightsResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode insights response: %w", err)
-	}
-
-	return &insightsResponse, nil
+	return &insights, nil
 }
 
-// GetAccountInsights retrieves insights for a user account
+// GetAccountInsights retrieves insights for a user account. Meta documents a
+// default range of yesterday and today, and no period parameter. For another
+// range, use Since and Until of GetAccountInsightsWithOptions.
 func (c *Client) GetAccountInsights(ctx context.Context, userID UserID, metrics []string, period string) (*InsightsResponse, error) {
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "userID cannot be empty", "userID")
@@ -251,20 +243,16 @@ func (c *Client) GetAccountInsights(ctx context.Context, userID UserID, metrics 
 	}
 
 	path := fmt.Sprintf("/%s/threads_insights", userID.String())
-	response, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var insights InsightsResponse
+	if err := c.getJSON(ctx, path, params, &insights, "account insights response"); err != nil {
 		return nil, fmt.Errorf("failed to get account insights: %w", err)
 	}
-
-	var insightsResponse InsightsResponse
-	if err := json.Unmarshal(response.Body, &insightsResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode insights response: %w", err)
-	}
-
-	return &insightsResponse, nil
+	return &insights, nil
 }
 
-// GetAccountInsightsWithOptions retrieves insights for a user account with advanced options
+// GetAccountInsightsWithOptions retrieves insights for a user account with
+// advanced options. Meta documents a default range of yesterday and today for
+// requests without Since and Until.
 func (c *Client) GetAccountInsightsWithOptions(ctx context.Context, userID UserID, opts *AccountInsightsOptions) (*InsightsResponse, error) {
 	if !userID.Valid() {
 		return nil, NewValidationError(400, ErrEmptyUserID, "userID cannot be empty", "userID")
@@ -370,17 +358,11 @@ func (c *Client) GetAccountInsightsWithOptions(ctx context.Context, userID UserI
 	}
 
 	path := fmt.Sprintf("/%s/threads_insights", userID.String())
-	response, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var insights InsightsResponse
+	if err := c.getJSON(ctx, path, params, &insights, "account insights response"); err != nil {
 		return nil, fmt.Errorf("failed to get account insights: %w", err)
 	}
-
-	var insightsResponse InsightsResponse
-	if err := json.Unmarshal(response.Body, &insightsResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode insights response: %w", err)
-	}
-
-	return &insightsResponse, nil
+	return &insights, nil
 }
 
 // validatePostInsightMetric validates if the provided metric is supported for post insights

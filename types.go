@@ -7,7 +7,7 @@ import (
 )
 
 // Time is a custom time type that handles Threads API timestamp format.
-// For timestamp format details, see: https://developers.facebook.com/docs/threads/reference
+// For timestamp format details, see: https://developers.facebook.com/documentation/threads/reference
 type Time struct {
 	time.Time
 }
@@ -16,6 +16,9 @@ type Time struct {
 func (t *Time) UnmarshalJSON(data []byte) error {
 	// Remove quotes from JSON string
 	str := strings.Trim(string(data), `"`)
+	if str == "" || str == "null" {
+		return nil
+	}
 
 	// Try different timestamp formats used by Threads API
 	formats := []string{
@@ -37,7 +40,7 @@ func (t *Time) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalJSON implements json.Marshaler for Time
-func (t *Time) MarshalJSON() ([]byte, error) {
+func (t Time) MarshalJSON() ([]byte, error) {
 	return json.Marshal(t.Format(time.RFC3339))
 }
 
@@ -75,9 +78,8 @@ type Post struct {
 	TopicTag          string        `json:"topic_tag,omitempty"`
 	GhostPostStatus   string        `json:"ghost_post_status,omitempty"`
 	// GhostPostExpirationTimestamp is only present for ghost posts (ghost_post_status != "").
-	// omitempty is safe here: the zero Time value is omitted on marshal, and absent fields
-	// are left at zero on unmarshal.
-	GhostPostExpirationTimestamp Time `json:"ghost_post_expiration_timestamp,omitempty"`
+	// Go 1.24 and later omit it from marshalled JSON when it is zero.
+	GhostPostExpirationTimestamp Time `json:"ghost_post_expiration_timestamp,omitzero"`
 	// IsVerified indicates if the post author's profile is verified on Threads.
 	// Available for replies and mentions. For conversations, only available on direct replies.
 	IsVerified bool `json:"is_verified,omitempty"`
@@ -91,7 +93,11 @@ type Post struct {
 	TextAttachment          *TextAttachment       `json:"text_attachment,omitempty"`
 	AllowlistedCountryCodes []string              `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string                `json:"location_id,omitempty"`
-	Location                *Location             `json:"location,omitempty"`
+	// Location has only the ID and Name; GetLocation returns the rest.
+	Location *Location `json:"location,omitempty"`
+	// ShareToInstagramStatus is "SUCCESS" or "FAILED" on a post just published with
+	// ShareToInstagram. Empty means the API did not say whether the Story was created.
+	ShareToInstagramStatus string `json:"crossreshare_to_ig_status,omitempty"`
 }
 
 // RecentSearch represents a recently searched keyword with its timestamp
@@ -109,17 +115,17 @@ type User struct {
 	Name                     string         `json:"name,omitempty"`                       // Available with appropriate fields
 	ProfilePicURL            string         `json:"profile_pic_url,omitempty"`            // Maps to threads_profile_picture_url
 	Biography                string         `json:"biography,omitempty"`                  // Maps to threads_biography
-	Website                  string         `json:"website,omitempty"`                    // Not available in basic profile
-	FollowersCount           int            `json:"followers_count"`                      // Not available in basic profile
-	MediaCount               int            `json:"media_count"`                          // Not available in basic profile
+	Website                  string         `json:"website,omitempty"`                    // Never set: the API has no such field
+	FollowersCount           int            `json:"followers_count"`                      // Never set: use AccountInsightFollowersCount
+	MediaCount               int            `json:"media_count"`                          // Never set: the API has no such field
 	IsVerified               bool           `json:"is_verified,omitempty"`                // Available with is_verified field
 	IsEligibleForGeoGating   bool           `json:"is_eligible_for_geo_gating,omitempty"` // Whether geo-gating is available for this user
 	RecentlySearchedKeywords []RecentSearch `json:"recently_searched_keywords,omitempty"` // Recently searched keywords with timestamps
 }
 
 // PublicUser represents a public Threads user profile retrieved via the
-// threads_profile_discovery scope. This contains public-facing information
-// about a user that can be accessed without authentication context.
+// threads_profile_discovery scope. The likes, quotes, replies, reposts and views
+// counts cover the past 7 days.
 type PublicUser struct {
 	Username          string `json:"username"`
 	Name              string `json:"name"`
@@ -134,9 +140,8 @@ type PublicUser struct {
 	ViewsCount        int    `json:"views_count"`
 }
 
-// PostContent represents generic post content interface.
-// This is a base structure for creating various types of posts.
-// For specific post types, use TextPostContent, ImagePostContent, etc.
+// PostContent is the content of a text reply made with CreateReply or
+// ReplyToPost. For everything else, use TextPostContent, ImagePostContent, etc.
 type PostContent struct {
 	Text      string `json:"text,omitempty"`
 	MediaType string `json:"media_type,omitempty"`
@@ -156,7 +161,10 @@ type TextPostContent struct {
 	TopicTag                string          `json:"topic_tag,omitempty"`
 	AllowlistedCountryCodes []string        `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string          `json:"location_id,omitempty"`
-	AutoPublishText         bool            `json:"auto_publish_text,omitempty"`
+	// AutoPublishText publishes with a single request instead of creating and then
+	// publishing a container. That request is not retried when its outcome is
+	// unknown, as a second one could publish the post twice.
+	AutoPublishText bool `json:"auto_publish_text,omitempty"`
 	// QuotedPostID makes this a quote post when provided
 	// Leave empty for regular text posts
 	QuotedPostID string `json:"quoted_post_id,omitempty"`
@@ -169,7 +177,7 @@ type TextPostContent struct {
 	TextAttachment *TextAttachment `json:"text_attachment,omitempty"`
 	// GIFAttachment allows attaching a GIF to the text post
 	// Can only be used with TEXT-only posts (not with image, video, or carousel posts)
-	// Supported providers: TENOR (deprecated) and GIPHY
+	// GIPHY is the only provider Threads supports
 	GIFAttachment *GIFAttachment `json:"gif_attachment,omitempty"`
 	// IsGhostPost marks the post as a ghost post (text-only, expires in 24h, no replies allowed)
 	IsGhostPost bool `json:"is_ghost_post,omitempty"`
@@ -178,6 +186,11 @@ type TextPostContent struct {
 	// IsMadeWithAI labels the post as containing AI-generated content (shows the "AI info" label).
 	// Leaving it false adds no self-disclosure but does not prevent Meta's automatic AI labeling.
 	IsMadeWithAI bool `json:"is_made_with_ai,omitempty"`
+	// ShareToInstagram also shares the post as a Story on the linked Instagram account.
+	// Needs the threads_share_to_instagram scope; Post.ShareToInstagramStatus has the result.
+	ShareToInstagram bool `json:"crossreshare_to_ig,omitempty"`
+	// ShareToInstagramDarkMode renders that Story in dark mode.
+	ShareToInstagramDarkMode bool `json:"crossreshare_to_ig_dark_mode,omitempty"`
 }
 
 // ImagePostContent represents content for image posts.
@@ -192,7 +205,7 @@ type ImagePostContent struct {
 	AllowlistedCountryCodes []string     `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string       `json:"location_id,omitempty"`
 	// QuotedPostID makes this a quote post when provided
-	// Leave empty for regular image posts
+	// Leave empty for regular posts
 	QuotedPostID string `json:"quoted_post_id,omitempty"`
 	// TextEntities marks specific text ranges as spoilers
 	// Max 10 entities per post. Each entity specifies offset and length of spoiler text.
@@ -204,6 +217,11 @@ type ImagePostContent struct {
 	// IsMadeWithAI labels the post as containing AI-generated content (shows the "AI info" label).
 	// Leaving it false adds no self-disclosure but does not prevent Meta's automatic AI labeling.
 	IsMadeWithAI bool `json:"is_made_with_ai,omitempty"`
+	// ShareToInstagram also shares the post as a Story on the linked Instagram account.
+	// Needs the threads_share_to_instagram scope; Post.ShareToInstagramStatus has the result.
+	ShareToInstagram bool `json:"crossreshare_to_ig,omitempty"`
+	// ShareToInstagramDarkMode renders that Story in dark mode.
+	ShareToInstagramDarkMode bool `json:"crossreshare_to_ig_dark_mode,omitempty"`
 }
 
 // VideoPostContent represents content for video posts.
@@ -218,7 +236,7 @@ type VideoPostContent struct {
 	AllowlistedCountryCodes []string     `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string       `json:"location_id,omitempty"`
 	// QuotedPostID makes this a quote post when provided
-	// Leave empty for regular image posts
+	// Leave empty for regular posts
 	QuotedPostID string `json:"quoted_post_id,omitempty"`
 	// TextEntities marks specific text ranges as spoilers
 	// Max 10 entities per post. Each entity specifies offset and length of spoiler text.
@@ -230,6 +248,11 @@ type VideoPostContent struct {
 	// IsMadeWithAI labels the post as containing AI-generated content (shows the "AI info" label).
 	// Leaving it false adds no self-disclosure but does not prevent Meta's automatic AI labeling.
 	IsMadeWithAI bool `json:"is_made_with_ai,omitempty"`
+	// ShareToInstagram also shares the post as a Story on the linked Instagram account.
+	// Needs the threads_share_to_instagram scope; Post.ShareToInstagramStatus has the result.
+	ShareToInstagram bool `json:"crossreshare_to_ig,omitempty"`
+	// ShareToInstagramDarkMode renders that Story in dark mode.
+	ShareToInstagramDarkMode bool `json:"crossreshare_to_ig_dark_mode,omitempty"`
 }
 
 // CarouselPostContent represents content for carousel posts.
@@ -243,7 +266,7 @@ type CarouselPostContent struct {
 	AllowlistedCountryCodes []string     `json:"allowlisted_country_codes,omitempty"`
 	LocationID              string       `json:"location_id,omitempty"`
 	// QuotedPostID makes this a quote post when provided
-	// Leave empty for regular image posts
+	// Leave empty for regular posts
 	QuotedPostID string `json:"quoted_post_id,omitempty"`
 	// TextEntities marks specific text ranges as spoilers
 	// Max 10 entities per post. Each entity specifies offset and length of spoiler text.
@@ -255,6 +278,11 @@ type CarouselPostContent struct {
 	// IsMadeWithAI labels the post as containing AI-generated content (shows the "AI info" label).
 	// Leaving it false adds no self-disclosure but does not prevent Meta's automatic AI labeling.
 	IsMadeWithAI bool `json:"is_made_with_ai,omitempty"`
+	// ShareToInstagram also shares the post as a Story on the linked Instagram account.
+	// Needs the threads_share_to_instagram scope; Post.ShareToInstagramStatus has the result.
+	ShareToInstagram bool `json:"crossreshare_to_ig,omitempty"`
+	// ShareToInstagramDarkMode renders that Story in dark mode.
+	ShareToInstagramDarkMode bool `json:"crossreshare_to_ig_dark_mode,omitempty"`
 }
 
 // ReplyControl defines who can reply to a post
@@ -300,7 +328,7 @@ const (
 
 // PostsResponse represents a paginated response containing multiple posts.
 // Use the Paging field to navigate through large result sets.
-// This is returned by endpoints like GetUserPosts, SearchPosts, etc.
+// This is returned by endpoints like GetUserPosts, KeywordSearch, etc.
 type PostsResponse struct {
 	Data   []Post `json:"data"`
 	Paging Paging `json:"paging"`
@@ -332,6 +360,8 @@ type Insight struct {
 	Description string      `json:"description"`
 	ID          string      `json:"id"`
 	TotalValue  *TotalValue `json:"total_value,omitempty"`
+	// LinkTotalValues holds the clicks metric, one entry per URL.
+	LinkTotalValues []TotalValue `json:"link_total_values,omitempty"`
 }
 
 // Value represents a metric value with optional timestamp
@@ -344,6 +374,22 @@ type Value struct {
 type TotalValue struct {
 	Value   int    `json:"value"`
 	LinkURL string `json:"link_url,omitempty"` // URL for click metrics
+	// Breakdowns holds the follower_demographics metric.
+	Breakdowns []InsightBreakdown `json:"breakdowns,omitempty"`
+}
+
+// InsightBreakdown is a metric split by the dimensions in DimensionKeys, such
+// as "country".
+type InsightBreakdown struct {
+	DimensionKeys []string                 `json:"dimension_keys"`
+	Results       []InsightBreakdownResult `json:"results"`
+}
+
+// InsightBreakdownResult is the value for one combination of dimensions.
+// DimensionValues, such as "US", are in the order of DimensionKeys.
+type InsightBreakdownResult struct {
+	DimensionValues []string `json:"dimension_values"`
+	Value           int      `json:"value"`
 }
 
 // Paging represents pagination information for navigating through result sets.
@@ -356,7 +402,7 @@ type Paging struct {
 }
 
 // PagingCursors represents cursor-based pagination for efficient data retrieval.
-// Before cursor fetches older items, After cursor fetches newer items.
+// Before fetches the page in front of this one, After the page that follows it.
 // These are opaque strings that should not be modified.
 type PagingCursors struct {
 	Before string `json:"before,omitempty"`
@@ -365,7 +411,8 @@ type PagingCursors struct {
 
 // PaginationOptions represents standard pagination parameters for API requests.
 // Limit controls the number of results per page (max varies by endpoint).
-// Use Before/After cursors from previous responses to navigate pages.
+// Use Before/After cursors from previous responses to navigate pages. The API
+// refuses a request with both.
 type PaginationOptions struct {
 	Limit  int    `json:"limit,omitempty"`
 	Before string `json:"before,omitempty"`
@@ -387,10 +434,18 @@ type PostsOptions struct {
 // fields returns the comma-separated fields to request, or defaults when
 // opts sets none.
 func (opts *PostsOptions) fields(defaults string) string {
-	if opts == nil || len(opts.Fields) == 0 {
+	if opts == nil {
 		return defaults
 	}
-	return strings.Join(opts.Fields, ",")
+	return fieldsOr(opts.Fields, defaults)
+}
+
+// fieldsOr returns fields as a comma-separated list, or defaults if empty.
+func fieldsOr(fields []string, defaults string) string {
+	if len(fields) == 0 {
+		return defaults
+	}
+	return strings.Join(fields, ",")
 }
 
 // RepliesOptions represents options for replies and conversation requests
@@ -399,6 +454,8 @@ type RepliesOptions struct {
 	Before  string `json:"before,omitempty"`
 	After   string `json:"after,omitempty"`
 	Reverse *bool  `json:"reverse,omitempty"` // true for reverse chronological, false for chronological (default: true)
+	// Fields lists the reply fields to request. Empty requests ReplyFields.
+	Fields []string `json:"fields,omitempty"`
 }
 
 // ApprovalStatus represents the approval status filter for pending replies
@@ -418,6 +475,8 @@ type PendingRepliesOptions struct {
 	After          string         `json:"after,omitempty"`
 	Reverse        *bool          `json:"reverse,omitempty"`         // true for reverse chronological (default), false for chronological
 	ApprovalStatus ApprovalStatus `json:"approval_status,omitempty"` // Filter by approval status: "pending" or "ignored"
+	// Fields lists the reply fields to request. Empty requests ReplyFields.
+	Fields []string `json:"fields,omitempty"`
 }
 
 // SearchOptions represents options for keyword and topic tag search
@@ -431,6 +490,8 @@ type SearchOptions struct {
 	Until          int64      `json:"until,omitempty"` // Unix timestamp
 	Before         string     `json:"before,omitempty"`
 	After          string     `json:"after,omitempty"`
+	// Fields lists the post fields to request. Empty requests PublicPostFields.
+	Fields []string `json:"fields,omitempty"`
 }
 
 // SearchType defines the search behavior
@@ -527,8 +588,8 @@ type PublishingLimits struct {
 	DeleteConfig             QuotaConfig `json:"delete_config"`
 	LocationSearchQuotaUsage int         `json:"location_search_quota_usage"`
 	LocationSearchConfig     QuotaConfig `json:"location_search_config"`
-	SearchQuotaUsage         int         `json:"search_quota_usage"`
-	SearchConfig             QuotaConfig `json:"search_config"`
+	SearchQuotaUsage         int         `json:"search_quota_usage"` // Always 0: the API does not return it
+	SearchConfig             QuotaConfig `json:"search_config"`      // Always empty, like SearchQuotaUsage
 }
 
 // QuotaConfig represents quota configuration for a specific operation type.
@@ -589,6 +650,24 @@ type Location struct {
 	Latitude   float64 `json:"latitude,omitempty"`
 	Longitude  float64 `json:"longitude,omitempty"`
 	PostalCode string  `json:"postal_code,omitempty"`
+}
+
+// UnmarshalJSON accepts a location object, and the {"data": [...]} list that
+// posts wrap theirs in.
+func (l *Location) UnmarshalJSON(data []byte) error {
+	type plain Location
+	var wrapped struct {
+		plain
+		Data []plain `json:"data"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return err
+	}
+	*l = Location(wrapped.plain)
+	if len(wrapped.Data) > 0 {
+		*l = Location(wrapped.Data[0])
+	}
+	return nil
 }
 
 // LocationSearchResponse represents the response from location search endpoint.
@@ -663,7 +742,8 @@ type GIFProvider string
 
 const (
 	// GIFProviderTenor is the Tenor GIF provider.
-	// Deprecated: Tenor API will be sunsetted by March 31, 2026. Use GIFProviderGiphy instead.
+	//
+	// Deprecated: Threads dropped Tenor on March 31, 2026. Use GIFProviderGiphy instead.
 	GIFProviderTenor GIFProvider = "TENOR"
 	// GIFProviderGiphy is the GIPHY GIF provider
 	GIFProviderGiphy GIFProvider = "GIPHY"
@@ -671,10 +751,10 @@ const (
 
 // GIFAttachment represents a GIF attachment for text posts
 // GIFs can only be attached to text-only posts (not image, video, or carousel posts)
-// Supported providers: TENOR (deprecated, sunset March 31, 2026) and GIPHY
+// GIPHY is the only provider Threads supports
 type GIFAttachment struct {
 	// GIFID is the ID of the GIF from the provider's API response
 	GIFID string `json:"gif_id"`
-	// Provider is the GIF provider ("TENOR" or "GIPHY")
+	// Provider is the GIF provider, GIFProviderGiphy
 	Provider GIFProvider `json:"provider"`
 }

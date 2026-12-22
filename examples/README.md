@@ -5,7 +5,7 @@ Working examples for the Threads API Go client.
 ## Prerequisites
 
 1. Create a Meta App at [Meta for Developers](https://developers.facebook.com/apps/)
-2. Enable Threads API following the [setup guide](https://developers.facebook.com/docs/threads/getting-started)
+2. Enable Threads API following the [setup guide](https://developers.facebook.com/documentation/threads/get-started)
 3. Configure OAuth redirect URI in app settings
 
 ## Setup
@@ -16,12 +16,14 @@ cp .env.example .env
 
 # Add your credentials to .env
 THREADS_CLIENT_ID=your_app_id_here
-THREADS_CLIENT_SECRET=your_app_secret_here  
+THREADS_CLIENT_SECRET=your_app_secret_here
 THREADS_REDIRECT_URI=https://your-domain.com/callback
 
-# Load environment
-source .env
+# Load environment (plain "source .env" does not export the variables)
+set -a; source .env; set +a
 ```
+
+All examples except `authentication` and `basic-usage` need `THREADS_ACCESS_TOKEN`. The authentication example prints one. **The post creation and reply examples publish real posts on that account.**
 
 ## Available Examples
 
@@ -35,7 +37,7 @@ cd authentication && go run main.go
 - Authorization URL generation
 - Code exchange for tokens
 - Long-lived token conversion
-- Token storage and validation
+- Token validation
 
 ### Existing Token (`existing-token/`)  
 Use client with existing access token (skip OAuth):
@@ -90,8 +92,9 @@ cd insights && go run main.go
 ## Quick Start Workflow
 
 ```bash
-# 1. Authenticate first
+# 1. Authenticate first, and export the token it prints
 cd authentication && go run main.go
+export THREADS_ACCESS_TOKEN=...
 
 # 2. Create posts  
 cd ../post-creation && go run main.go
@@ -108,8 +111,7 @@ cd ../insights && go run main.go
 - `THREADS_REDIRECT_URI` - OAuth redirect URI
 
 **Optional:**
-- `THREADS_ACCESS_TOKEN` - Existing token (for testing)
-- `THREADS_DEBUG` - Enable debug logging
+- `THREADS_ACCESS_TOKEN` - Existing token, read by the examples, not by the library
 
 ## Troubleshooting
 
@@ -120,6 +122,6 @@ cd ../insights && go run main.go
 
 ## Support
 
-- [Meta Threads API Documentation](https://developers.facebook.com/docs/threads) - Official API docs
-- [Threads API Reference](https://developers.facebook.com/docs/threads/reference) - Complete endpoint reference
-- Use debug mode for detailed request/response logging
+- [Meta Threads API Documentation](https://developers.facebook.com/documentation/threads) - Official API docs
+- [Threads API Reference](https://developers.facebook.com/documentation/threads/reference) - Complete endpoint reference
+- Set `Config.Logger` for detailed request/response logging

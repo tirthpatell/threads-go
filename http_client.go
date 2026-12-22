@@ -42,6 +42,10 @@ type RequestOptions struct {
 	Body        interface{}
 	Headers     map[string]string
 	Context     context.Context
+
+	// notIdempotent marks a request that would act twice if it were sent twice.
+	// It is retried only when the API refused it for exceeding a rate limit.
+	notIdempotent bool
 }
 
 // Response wraps HTTP response with additional metadata
@@ -148,6 +152,12 @@ type httpConfigSnapshot struct {
 	allowInsecureBaseURL bool
 }
 
+// withoutRetries returns a copy that sends each request once.
+func (s httpConfigSnapshot) withoutRetries() httpConfigSnapshot {
+	s.retryConfig.MaxRetries = 0
+	return s
+}
+
 func (h *HTTPClient) configSnapshot() httpConfigSnapshot {
 	h.mu.RLock()
 	snapshot := httpConfigSnapshot{
@@ -215,11 +225,12 @@ func (h *HTTPClient) DoWithConfig(opts *RequestOptions, accessToken string, requ
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			// Wait before retry
-			select {
-			case <-opts.Context.Done():
-				return nil, opts.Context.Err()
-			case <-time.After(delay):
+			wait := delay
+			if retryAfter := retryAfterOf(lastErr); retryAfter > wait {
+				wait = retryAfter
+			}
+			if err := sleepCtx(opts.Context, wait); err != nil {
+				return nil, err
 			}
 
 			// Exponential backoff
@@ -233,9 +244,22 @@ func (h *HTTPClient) DoWithConfig(opts *RequestOptions, accessToken string, requ
 		if err != nil {
 			lastErr = err
 
+			if opts.notIdempotent && !IsRateLimitError(err) {
+				return nil, notTemporary(err)
+			}
+
 			// Check if error is retry-able
 			if !h.isRetryableError(err) {
 				return nil, err
+			}
+
+			// A retry before the API's own deadline is refused again. Report the
+			// rate limit now if waiting that long is not possible.
+			if retryAfter := retryAfterOf(err); retryAfter > 0 {
+				deadline, hasDeadline := opts.Context.Deadline()
+				if retryAfter > requestConfig.retryConfig.MaxDelay || (hasDeadline && time.Until(deadline) < retryAfter) {
+					return nil, err
+				}
 			}
 
 			h.logRetry(requestConfig.logger, attempt, maxRetries, err)
@@ -251,6 +275,28 @@ func (h *HTTPClient) DoWithConfig(opts *RequestOptions, accessToken string, requ
 	}
 
 	return nil, fmt.Errorf("request failed after %d retries: %w", maxRetries, lastErr)
+}
+
+// notTemporary clears the flags that tell a caller to retry, from the error of a
+// request that may have taken effect.
+func notTemporary(err error) error {
+	if base := extractBaseError(err); base != nil {
+		base.IsTransient = false
+	}
+	var netErr *NetworkError
+	if errors.As(err, &netErr) {
+		netErr.Temporary = false
+	}
+	return err
+}
+
+// retryAfterOf returns how long the API asked to wait before retrying, or 0.
+func retryAfterOf(err error) time.Duration {
+	var rateLimitErr *RateLimitError
+	if errors.As(err, &rateLimitErr) {
+		return rateLimitErr.RetryAfter
+	}
+	return 0
 }
 
 // executeRequest performs a single HTTP request
@@ -407,9 +453,7 @@ func (h *HTTPClient) parseRateLimitHeaders(headers http.Header) *RateLimitInfo {
 	}
 
 	if retryAfterStr := headers.Get("Retry-After"); retryAfterStr != "" {
-		if retryAfter, err := strconv.Atoi(retryAfterStr); err == nil {
-			rateLimitInfo.RetryAfter = time.Duration(retryAfter) * time.Second
-		}
+		rateLimitInfo.RetryAfter = parseRetryAfter(retryAfterStr)
 	}
 
 	// Return nil if no rate limit headers found
@@ -420,16 +464,33 @@ func (h *HTTPClient) parseRateLimitHeaders(headers http.Header) *RateLimitInfo {
 	return rateLimitInfo
 }
 
+// parseRetryAfter reads a Retry-After header, which holds seconds or a date.
+func parseRetryAfter(value string) time.Duration {
+	if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(at); wait > 0 {
+			return wait
+		}
+	}
+	return 0
+}
+
 // createErrorFromResponse creates appropriate error types based on HTTP response
 func (h *HTTPClient) createErrorFromResponse(resp *Response) error {
 	var apiErr struct {
 		Error struct {
-			Message      string `json:"message"`
-			Type         string `json:"type"`
-			Code         int    `json:"code"`
-			IsTransient  bool   `json:"is_transient"`
-			ErrorSubcode int    `json:"error_subcode"`
+			Message        string `json:"message"`
+			Type           string `json:"type"`
+			Code           int    `json:"code"`
+			IsTransient    bool   `json:"is_transient"`
+			ErrorSubcode   int    `json:"error_subcode"`
+			ErrorUserTitle string `json:"error_user_title"`
+			ErrorUserMsg   string `json:"error_user_msg"`
 		} `json:"error"`
+		// The OAuth endpoints answer {"error_type", "code", "error_message"}
+		ErrorMessage string `json:"error_message"`
 	}
 
 	// Try to parse error response
@@ -438,33 +499,30 @@ func (h *HTTPClient) createErrorFromResponse(resp *Response) error {
 	isTransient := false
 
 	if len(resp.Body) > 0 {
-		if err := json.Unmarshal(resp.Body, &apiErr); err == nil && apiErr.Error.Message != "" {
-			message = apiErr.Error.Message
-			isTransient = apiErr.Error.IsTransient
-			if apiErr.Error.Code != 0 {
-				errorCode = apiErr.Error.Code
+		if err := json.Unmarshal(resp.Body, &apiErr); err == nil {
+			if apiErr.Error.Message != "" {
+				message = apiErr.Error.Message
+				isTransient = apiErr.Error.IsTransient
+				if apiErr.Error.Code != 0 {
+					errorCode = apiErr.Error.Code
+				}
+			} else if apiErr.ErrorMessage != "" {
+				message = apiErr.ErrorMessage
 			}
 		}
 	}
 
-	details := string(resp.Body)
-	if len(details) > 500 {
-		details = details[:500] + "..."
-	}
+	details := truncateDetails(resp.Body)
 
 	// API-level auth codes take priority over HTTP status. Meta returns 5xx
 	// for token failures on some endpoints (e.g. /debug_token returns HTTP 500
 	// for error 190), which would otherwise be misclassified as retryable 5xx.
 	var resultErr error
-	if isAuthErrorCode(errorCode) {
-		authErr := NewAuthenticationError(errorCode, message, details)
-		setErrorMetadata(authErr, false, resp.StatusCode, apiErr.Error.ErrorSubcode)
-		return authErr
-	}
-	switch resp.StatusCode {
-	case 401, 403:
+	switch status := resp.StatusCode; {
+	case isAuthErrorCode(errorCode):
+		isTransient = false
 		resultErr = NewAuthenticationError(errorCode, message, details)
-	case 429:
+	case status == 429 || isRateLimitErrorCode(errorCode):
 		retryAfter := time.Duration(0)
 		resetTime := time.Time{}
 		if resp.RateLimit != nil {
@@ -473,6 +531,9 @@ func (h *HTTPClient) createErrorFromResponse(resp *Response) error {
 			}
 			if !resp.RateLimit.Reset.IsZero() {
 				resetTime = resp.RateLimit.Reset
+				if wait := time.Until(resetTime); retryAfter == 0 && wait > 0 {
+					retryAfter = wait
+				}
 			}
 		}
 
@@ -485,17 +546,40 @@ func (h *HTTPClient) createErrorFromResponse(resp *Response) error {
 			rl.MarkRateLimited(resetTime)
 		}
 
+		// A Retry-After without a limit is about this request. It must not make
+		// the shared limiter hold back every other one.
+		if retryAfter == 0 && resp.Response != nil {
+			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		}
+
 		resultErr = NewRateLimitError(errorCode, message, details, retryAfter)
-	case 400, 422:
+	case status == 401 || status == 403:
+		resultErr = NewAuthenticationError(errorCode, message, details)
+	case status == 400 || status == 422:
 		resultErr = NewValidationError(errorCode, message, details, "")
 	default:
 		resultErr = NewAPIError(errorCode, message, details, resp.RequestID)
 	}
 
 	setErrorMetadata(resultErr, isTransient, resp.StatusCode, apiErr.Error.ErrorSubcode)
+	if base := extractBaseError(resultErr); base != nil {
+		base.UserTitle = apiErr.Error.ErrorUserTitle
+		base.UserMessage = apiErr.Error.ErrorUserMsg
+	}
 
 	return resultErr
 }
+
+// truncateDetails returns the first 500 bytes of body as valid UTF-8.
+func truncateDetails(body []byte) string {
+	if len(body) <= 500 {
+		return string(body)
+	}
+	return strings.ToValidUTF8(string(body[:500]), "") + "..."
+}
+
+// errCodePermission is Meta's code for a missing permission.
+const errCodePermission = 10
 
 // isAuthErrorCode reports whether code is a well-known Meta/Threads top-level
 // auth error that should always map to AuthenticationError, regardless of HTTP
@@ -511,6 +595,20 @@ func isAuthErrorCode(code int) bool {
 	return false
 }
 
+// isRateLimitErrorCode reports whether code is one of Meta's throttling codes.
+// The API sends them with other statuses than 429 too. See
+// https://developers.facebook.com/docs/graph-api/overview/rate-limiting
+func isRateLimitErrorCode(code int) bool {
+	switch code {
+	case 4, // App request limit reached
+		17,  // User request limit reached
+		32,  // User or app limit of the Pages API reached
+		613: // Custom rate limit reached
+		return true
+	}
+	return false
+}
+
 // isNonRetryablePermanentErrorCode reports whether the given Meta error code
 // is a permanent failure that won't be fixed by retrying. Meta returns HTTP
 // 5xx for these on some endpoints (notably /threads_publish), which would
@@ -521,7 +619,7 @@ func isAuthErrorCode(code int) bool {
 // IsAuthenticationError() short-circuit at the top of isRetryableError.
 func isNonRetryablePermanentErrorCode(code int) bool {
 	switch code {
-	case 10:
+	case errCodePermission:
 		// GraphMethodException — "Application does not have permission for
 		// this action". Meta returns this from /threads_publish for some
 		// app/permission configurations; per the API troubleshooting docs
@@ -585,6 +683,10 @@ func sanitizeNetworkError(err error) error {
 
 // isRetryableError determines if an error should trigger a retry
 func (h *HTTPClient) isRetryableError(err error) bool {
+	return isRetryableError(err)
+}
+
+func isRetryableError(err error) bool {
 	// Authentication errors are never retryable — the token is invalid and
 	// no amount of retrying will fix it. Guard this before the status-code
 	// check below: setErrorMetadata stores the HTTP status (e.g. 500 from
@@ -594,9 +696,12 @@ func (h *HTTPClient) isRetryableError(err error) bool {
 		return false
 	}
 
-	// Rate limit errors are retry-able
-	if IsRateLimitError(err) {
-		return true
+	// HTTP 429 is retry-able. A throttling code under another status is a used
+	// up quota, which a retry seconds later only adds to.
+	var rateLimitErr *RateLimitError
+	if errors.As(err, &rateLimitErr) {
+		status := rateLimitErr.HTTPStatusCode
+		return status == 0 || status == http.StatusTooManyRequests || rateLimitErr.IsTransient
 	}
 
 	// Temporary network errors are retry-able
@@ -689,7 +794,6 @@ func (h *HTTPClient) logRetry(logger Logger, attempt, maxRetries int, err error)
 	)
 }
 
-// sanitizeHeaders removes sensitive headers from logging
 // sanitizeHeaders reduces a header set to its names for logging. Values are
 // never emitted: RequestOptions.Headers lets callers attach arbitrary headers,
 // and a name-based heuristic cannot know that a custom header does not carry a

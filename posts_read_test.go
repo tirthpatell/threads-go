@@ -541,11 +541,11 @@ func TestPostsOptions_Fields(t *testing.T) {
 			_, err := c.GetUserPostsWithOptions(context.Background(), ConvertToUserID("12345"), opts)
 			return err
 		}},
-		{"GetUserMentions", PostExtendedFields, func(c *Client, opts *PostsOptions) error {
+		{"GetUserMentions", PublicPostFields, func(c *Client, opts *PostsOptions) error {
 			_, err := c.GetUserMentions(context.Background(), ConvertToUserID("12345"), opts)
 			return err
 		}},
-		{"GetPublicProfilePosts", PostExtendedFields, func(c *Client, opts *PostsOptions) error {
+		{"GetPublicProfilePosts", PublicPostFields, func(c *Client, opts *PostsOptions) error {
 			_, err := c.GetPublicProfilePosts(context.Background(), "someone", opts)
 			return err
 		}},

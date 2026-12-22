@@ -2,7 +2,6 @@ package threads
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -10,7 +9,7 @@ import (
 // DeletePost deletes a specific post by ID with proper validation and confirmation.
 // Returns the deleted post ID as reported by the API. If the API response cannot
 // be parsed, the returned ID will be an empty string; a non-nil error is only
-// returned when the HTTP request itself fails or the server returns a non-200 status.
+// returned when the request fails or the API reports that it did not delete the post.
 // Note: The API enforces a limit of 100 deletes per 24-hour window. Check
 // PublishingLimits.DeleteQuotaUsage via GetPublishingLimits to monitor usage.
 // The threads_delete permission scope is required for this endpoint.
@@ -29,47 +28,26 @@ func (c *Client) DeletePost(ctx context.Context, postID PostID) (string, error) 
 		return "", err
 	}
 
-	// Make API call to delete post
-	path := fmt.Sprintf("/%s", postID.String())
-	resp, err := c.httpClient.DELETEContext(ctx, path, c.getAccessTokenSafe())
-	if err != nil {
+	return c.deleteOwnPost(ctx, postID)
+}
+
+// deleteOwnPost deletes a post whose ownership has been checked
+func (c *Client) deleteOwnPost(ctx context.Context, postID PostID) (string, error) {
+	// A confirmation can take longer than the token lasts
+	if err := c.EnsureValidToken(ctx); err != nil {
 		return "", err
 	}
 
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return "", NewValidationError(404, "Post not found", fmt.Sprintf("Post with ID %s does not exist or is not accessible", postID.String()), "post_id")
-	}
-
-	if resp.StatusCode == 403 {
-		return "", NewAuthenticationError(403, "Access denied", fmt.Sprintf("Cannot delete post %s - insufficient permissions or not the post owner", postID.String()))
+	resp, err := c.httpClient.DELETEContext(ctx, "/"+postID.String(), c.getAccessTokenSafe())
+	if err != nil {
+		return "", err
 	}
 
 	if resp.StatusCode != 200 {
 		return "", c.handleAPIError(resp)
 	}
 
-	// Parse response to confirm deletion
-	var deleteResp struct {
-		Success   bool   `json:"success"`
-		DeletedID string `json:"deleted_id"`
-	}
-
-	if len(resp.Body) > 0 {
-		if err := json.Unmarshal(resp.Body, &deleteResp); err != nil {
-			// If we can't parse the response but got 200, assume success
-			if logger := c.getConfig().Logger; logger != nil {
-				logger.Warn("Could not parse delete response, but got 200 status", "post_id", postID.String())
-			}
-		}
-	}
-
-	// Log successful deletion if logger is available
-	if logger := c.getConfig().Logger; logger != nil {
-		logger.Info("Successfully deleted post", "post_id", postID.String())
-	}
-
-	return deleteResp.DeletedID, nil
+	return c.checkSuccess(resp, "delete post "+postID.String())
 }
 
 // DeletePostWithConfirmation deletes a post with an additional confirmation step
@@ -93,19 +71,30 @@ func (c *Client) DeletePostWithConfirmation(ctx context.Context, postID PostID, 
 		return "", NewValidationError(400, "Deletion cancelled", "User cancelled the deletion", "confirmation")
 	}
 
-	// Proceed with deletion
-	return c.DeletePost(ctx, postID)
+	if err := c.checkPostOwnership(ctx, post); err != nil {
+		return "", err
+	}
+
+	return c.deleteOwnPost(ctx, postID)
 }
 
 // validatePostOwnership checks that the post exists and is owned by the
-// authenticated user. Empty identifiers on either side fail closed —
-// otherwise two empty strings would compare equal and silently authorise
-// deletion.
+// authenticated user.
 func (c *Client) validatePostOwnership(ctx context.Context, postID PostID) error {
-	// Get the post to check ownership
-	post, err := c.GetPost(ctx, postID)
+	post, err := c.getPostFields(ctx, postID, "id,owner,username")
 	if err != nil {
 		return err
+	}
+	return c.checkPostOwnership(ctx, post)
+}
+
+// checkPostOwnership checks that post is owned by the authenticated user. Empty
+// identifiers on either side fail closed — otherwise two empty strings would
+// compare equal and silently authorise deletion.
+func (c *Client) checkPostOwnership(ctx context.Context, post *Post) error {
+	// The token's own user ID usually settles it without another request
+	if post.Owner != nil && post.Owner.ID != "" && post.Owner.ID == c.getUserID() {
+		return nil
 	}
 
 	// Get authenticated user info
@@ -121,17 +110,17 @@ func (c *Client) validatePostOwnership(ctx context.Context, postID PostID) error
 	// doesn't collide with username handle changes.
 	if post.Owner != nil && post.Owner.ID != "" && me.ID != "" {
 		if post.Owner.ID != me.ID {
-			return NewAuthenticationError(403, "Cannot delete post", fmt.Sprintf("Post %s is owned by user ID %s, not %s", postID.String(), post.Owner.ID, me.ID))
+			return NewAuthenticationError(403, "Cannot delete post", fmt.Sprintf("Post %s is owned by user ID %s, not %s", post.ID, post.Owner.ID, me.ID))
 		}
 		return nil
 	}
 
 	// Fall back to username when owner ID is unavailable.
 	if post.Username == "" || me.Username == "" {
-		return NewAuthenticationError(403, "Cannot verify post ownership", fmt.Sprintf("Post %s has no comparable owner identifier (post.Owner=%v, post.Username=%q, me.ID=%q, me.Username=%q)", postID.String(), post.Owner, post.Username, me.ID, me.Username))
+		return NewAuthenticationError(403, "Cannot verify post ownership", fmt.Sprintf("Post %s has no comparable owner identifier (post.Owner=%v, post.Username=%q, me.ID=%q, me.Username=%q)", post.ID, post.Owner, post.Username, me.ID, me.Username))
 	}
 	if post.Username != me.Username {
-		return NewAuthenticationError(403, "Cannot delete post", fmt.Sprintf("Post %s belongs to user %s, not %s", postID.String(), post.Username, me.Username))
+		return NewAuthenticationError(403, "Cannot delete post", fmt.Sprintf("Post %s belongs to user %s, not %s", post.ID, post.Username, me.Username))
 	}
 
 	return nil

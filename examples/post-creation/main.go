@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/tirthpatell/threads-go"
@@ -25,17 +26,13 @@ func main() {
 	fmt.Println()
 
 	// Create client from environment variables
-	client, err := threads.NewClientFromEnv()
+	config, err := threads.NewConfigFromEnv()
 	if err != nil {
-		log.Fatalf("Failed to create client: %v\nMake sure to set THREADS_CLIENT_ID, THREADS_CLIENT_SECRET, and THREADS_REDIRECT_URI", err)
+		log.Fatalf("Failed to read configuration: %v", err)
 	}
-
-	// Check if we're authenticated
-	if !client.IsAuthenticated() {
-		fmt.Println("Client is not authenticated")
-		fmt.Println("Run the authentication example first to get a token")
-		fmt.Println("   Or set THREADS_ACCESS_TOKEN environment variable")
-		return
+	client, err := threads.NewClientWithToken(os.Getenv("THREADS_ACCESS_TOKEN"), config)
+	if err != nil {
+		log.Fatalf("Failed to create client: %v\nSet THREADS_ACCESS_TOKEN; the authentication example prints a token", err)
 	}
 
 	fmt.Println("Client authenticated and ready")
@@ -125,7 +122,7 @@ func createAdvancedTextPost(client *threads.Client) {
 	ctx := context.Background()
 	content := &threads.TextPostContent{
 		Text:           "Check out the Threads API documentation for developers!\n\nPerfect for building integrations and automating your Threads presence.",
-		LinkAttachment: "https://developers.facebook.com/docs/threads",
+		LinkAttachment: "https://developers.facebook.com/documentation/threads",
 		ReplyControl:   threads.ReplyControlAccountsYouFollow,
 		TopicTag:       "ThreadsAPI",
 		// AutoPublishText: true, // Uncomment to use direct publishing
@@ -197,47 +194,38 @@ func createVideoPost(client *threads.Client) {
 	printPostInfo(post)
 }
 
-func createCarouselPost(_ *threads.Client) {
-	fmt.Println(" Note: Carousel posts require pre-created container IDs")
-	fmt.Println("   In a real application, you would:")
-	fmt.Println("   1. Create individual media containers first")
-	fmt.Println("   2. Use their IDs in the carousel post")
-	fmt.Println("   3. This example shows the structure")
+func createCarouselPost(client *threads.Client) {
+	ctx := context.Background()
 
-	// In a real application, you would create containers first:
-	// container1, err := client.createImageContainer(...)
-	// container2, err := client.createVideoContainer(...)
-
-	// For demonstration, we'll show what the call would look like
-	content := &threads.CarouselPostContent{
-		Text: "Amazing carousel post with multiple media items!\n\nSwipe to see more content.",
-		Children: []string{
-			"container_id_1", // These would be real container IDs
-			"container_id_2",
-			"container_id_3",
-		},
-		ReplyControl: threads.ReplyControlEveryone,
+	// Each item needs its own container first
+	var children []string
+	for _, imageURL := range []string{"https://picsum.photos/800/600?random=2", "https://picsum.photos/800/600?random=3"} {
+		containerID, err := client.CreateMediaContainer(ctx, threads.MediaTypeImage, imageURL, "A random image from Picsum")
+		if err != nil {
+			fmt.Printf(" Failed to create media container: %v\n", err)
+			handlePostError(err)
+			return
+		}
+		children = append(children, containerID.String())
 	}
 
-	fmt.Printf(" Carousel post structure:\n")
-	fmt.Printf("   Text: %s\n", content.Text)
-	fmt.Printf("   Children: %v\n", content.Children)
-	fmt.Printf("   Reply control: %s\n", content.ReplyControl)
+	post, err := client.CreateCarouselPost(ctx, &threads.CarouselPostContent{
+		Text:         "Carousel post with multiple media items!\n\nSwipe to see more content.",
+		Children:     children,
+		ReplyControl: threads.ReplyControlEveryone,
+	})
+	if err != nil {
+		fmt.Printf(" Failed to create carousel post: %v\n", err)
+		handlePostError(err)
+		return
+	}
 
-	// Uncomment to actually create (requires real container IDs):
-	// post, err := client.CreateCarouselPost(content)
-	// if err != nil {
-	//     fmt.Printf(" Failed to create carousel post: %v\n", err)
-	//     handlePostError(err)
-	//     return
-	// }
-	// fmt.Println(" Carousel post created successfully!")
-	// printPostInfo(post)
-
-	fmt.Println(" This example shows the structure - implement container creation for full functionality")
+	fmt.Println(" Carousel post created successfully!")
+	printPostInfo(post)
 }
 
-func createQuotePost(_ *threads.Client) {
+func createQuotePost(client *threads.Client) {
+	ctx := context.Background()
 	fmt.Println(" Note: Quote posts require an existing post ID to quote")
 	fmt.Println("   In a real application, you would have a specific post ID")
 
@@ -264,11 +252,13 @@ func createQuotePost(_ *threads.Client) {
 	// }
 	// fmt.Println(" Quote post created successfully!")
 	// printPostInfo(post)
+	_, _ = ctx, client
 
 	fmt.Println(" Replace 'example_post_id_to_quote' with a real post ID to create quote posts")
 }
 
-func createRepost(_ *threads.Client) {
+func createRepost(client *threads.Client) {
+	ctx := context.Background()
 	fmt.Println(" Note: Reposts require an existing post ID to repost")
 	fmt.Println("   This is similar to retweeting on Twitter")
 
@@ -287,6 +277,7 @@ func createRepost(_ *threads.Client) {
 	// }
 	// fmt.Println(" Repost created successfully!")
 	// printPostInfo(post)
+	_, _ = ctx, client
 
 	fmt.Println(" Replace 'example_post_id_to_repost' with a real post ID to create reposts")
 }
@@ -317,7 +308,7 @@ func createGIFPost(client *threads.Client) {
 	// printPostInfo(post)
 	_ = ctx
 
-	fmt.Println(" Note: Tenor is deprecated (sunset March 31, 2026). Use GIFProviderGiphy instead.")
+	fmt.Println(" Replace 'your-giphy-gif-id' with an ID from the GIPHY API to create GIF posts")
 }
 
 func createGhostPost(client *threads.Client) {
@@ -399,7 +390,11 @@ func demonstrateErrorHandling(client *threads.Client) {
 }
 
 func handlePostError(err error) {
+	var fetchErr *threads.PostFetchError
 	switch {
+	case errors.As(err, &fetchErr):
+		fmt.Printf("    The post is live as %s, only reading it back failed\n", fetchErr.PostID)
+
 	case threads.IsValidationError(err):
 		var validationErr *threads.ValidationError
 		errors.As(err, &validationErr)

@@ -6,13 +6,10 @@ import (
 	"net/url"
 )
 
-// SearchLocations searches for locations by query, latitude/longitude
+// SearchLocations searches for locations by query, by coordinates, or by both.
+// The API needs latitude and longitude together. Until the app has advanced
+// access to threads_location_tagging, it searches for "Menlo Park" instead.
 func (c *Client) SearchLocations(ctx context.Context, query string, latitude, longitude *float64) (*LocationSearchResponse, error) {
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
 	// Build query parameters
 	params := url.Values{
 		"fields": {LocationFields}, // Include all location fields for search results
@@ -37,26 +34,14 @@ func (c *Client) SearchLocations(ctx context.Context, query string, latitude, lo
 	}
 
 	if !hasParams {
-		return nil, NewValidationError(400, "At least one search parameter required", "Must provide query, latitude, or longitude", "search_params")
+		return nil, NewValidationError(400, "At least one search parameter required", "Must provide a query, or both latitude and longitude", "search_params")
 	}
 
-	// Make API call
-	resp, err := c.httpClient.GETContext(ctx, "/location_search", params, c.getAccessTokenSafe())
-	if err != nil {
+	var locations LocationSearchResponse
+	if err := c.getJSON(ctx, "/location_search", params, &locations, "location search response"); err != nil {
 		return nil, err
 	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var locationResp LocationSearchResponse
-	if err := safeJSONUnmarshal(resp.Body, &locationResp, "location search response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &locationResp, nil
+	return &locations, nil
 }
 
 // GetLocation retrieves location details
@@ -65,37 +50,9 @@ func (c *Client) GetLocation(ctx context.Context, locationID LocationID) (*Locat
 		return nil, NewValidationError(400, "Location ID is required", "locationID cannot be empty", "location_id")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
-	// Build query parameters with location fields
-	params := url.Values{
-		"fields": {LocationFields},
-	}
-
-	// Make API call
-	path := fmt.Sprintf("/%s", locationID.String())
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var location Location
+	if err := c.getJSON(ctx, "/"+locationID.String(), url.Values{"fields": {LocationFields}}, &location, "location details"); err != nil {
 		return nil, fmt.Errorf("failed to get location: %w", err)
 	}
-
-	// Handle specific error cases
-	if resp.StatusCode == 404 {
-		return nil, NewValidationError(404, "Location not found", fmt.Sprintf("Location with ID %s does not exist", locationID.String()), "location_id")
-	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var location Location
-	if err := safeJSONUnmarshal(resp.Body, &location, "location details", resp.RequestID); err != nil {
-		return nil, err
-	}
-
 	return &location, nil
 }

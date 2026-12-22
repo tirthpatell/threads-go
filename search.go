@@ -2,7 +2,6 @@ package threads
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"strings"
 )
@@ -13,15 +12,10 @@ func (c *Client) KeywordSearch(ctx context.Context, query string, opts *SearchOp
 		return nil, NewValidationError(400, ErrEmptySearchQuery, "Cannot search without a query string", "query")
 	}
 
-	// Ensure we have a valid token
-	if err := c.EnsureValidToken(ctx); err != nil {
-		return nil, err
-	}
-
 	// Build query parameters according to API documentation
 	params := url.Values{
 		"q":      {query},
-		"fields": {PostExtendedFields}, // Use PostExtendedFields for comprehensive search results
+		"fields": {PublicPostFields},
 	}
 
 	// Add search options if provided
@@ -42,52 +36,23 @@ func (c *Client) KeywordSearch(ctx context.Context, query string, opts *SearchOp
 		}
 		if opts.AuthorUsername != "" {
 			// Strip leading @ if present for convenience
-			username := strings.TrimPrefix(opts.AuthorUsername, "@")
-			if strings.TrimSpace(username) == "" {
+			username := strings.TrimPrefix(strings.TrimSpace(opts.AuthorUsername), "@")
+			if username == "" {
 				return nil, NewValidationError(400, "Invalid author username", "Author username cannot be empty", "author_username")
 			}
 			params.Set("author_username", username)
 		}
-		if opts.Limit > 0 {
-			if opts.Limit > 100 {
-				return nil, NewValidationError(400, "Limit too large", "Maximum limit is 100 posts per request", "limit")
-			}
-			params.Set("limit", fmt.Sprintf("%d", opts.Limit))
+		if err := NewValidator().ValidateSearchOptions(opts); err != nil {
+			return nil, err
 		}
-		if opts.Since > 0 {
-			// Validate timestamp according to API documentation
-			if opts.Since < 1688540400 {
-				return nil, NewValidationError(400, "Invalid since timestamp", "Since timestamp must be greater than or equal to 1688540400", "since")
-			}
-			params.Set("since", fmt.Sprintf("%d", opts.Since))
-		}
-		if opts.Until > 0 {
-			params.Set("until", fmt.Sprintf("%d", opts.Until))
-		}
-		if opts.Before != "" {
-			params.Set("before", opts.Before)
-		}
-		if opts.After != "" {
-			params.Set("after", opts.After)
-		}
+		setPaging(params, opts.Limit, opts.Before, opts.After)
+		setTimeRange(params, opts.Since, opts.Until)
+		params.Set("fields", fieldsOr(opts.Fields, PublicPostFields))
 	}
 
-	// Make API call to keyword search endpoint
-	path := "/keyword_search"
-	resp, err := c.httpClient.GETContext(ctx, path, params, c.getAccessTokenSafe())
-	if err != nil {
+	var posts PostsResponse
+	if err := c.getJSON(ctx, "/keyword_search", params, &posts, "keyword search response"); err != nil {
 		return nil, err
 	}
-
-	if resp.StatusCode != 200 {
-		return nil, c.handleAPIError(resp)
-	}
-
-	// Parse response
-	var postsResp PostsResponse
-	if err := safeJSONUnmarshal(resp.Body, &postsResp, "keyword search response", resp.RequestID); err != nil {
-		return nil, err
-	}
-
-	return &postsResp, nil
+	return &posts, nil
 }

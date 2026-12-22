@@ -116,7 +116,7 @@ func (rl *RateLimiter) Wait(ctx context.Context) error {
 		}
 
 		rl.mu.Lock()
-		if rl.resetTime.After(originalResetTime) {
+		if rl.rateLimited && rl.resetTime.After(originalResetTime) {
 			// Rate limit was extended while we slept; recalculate and loop
 			originalResetTime = rl.resetTime
 			waitTime = time.Until(rl.resetTime)
@@ -146,6 +146,9 @@ func (rl *RateLimiter) UpdateFromHeaders(rateLimitInfo *RateLimitInfo) {
 
 	if rateLimitInfo.Remaining >= 0 {
 		rl.remaining = rateLimitInfo.Remaining
+	}
+	if rateLimitInfo.Remaining > 0 {
+		rl.rateLimited = false // Requests get through again
 	}
 
 	if !rateLimitInfo.Reset.IsZero() {
