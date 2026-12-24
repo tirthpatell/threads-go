@@ -122,6 +122,7 @@ func TestErrors_RateLimitCodes(t *testing.T) {
 }
 
 func TestErrors_RetryAfter(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name         string
 		header       string
@@ -207,6 +208,7 @@ func TestErrors_RetryAfterBeyondDeadline(t *testing.T) {
 // TestRateLimiter_EndsWithASuccess: a request that got through with quota left
 // ends the wait of all others.
 func TestRateLimiter_EndsWithASuccess(t *testing.T) {
+	t.Parallel()
 	limiter := NewRateLimiter(&RateLimiterConfig{})
 	limiter.MarkRateLimited(time.Now().Add(300 * time.Millisecond))
 	waited := make(chan error, 1)

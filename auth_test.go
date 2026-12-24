@@ -1174,6 +1174,7 @@ func TestTokenMethods_ContextErrorKeepsCause(t *testing.T) {
 }
 
 func TestGetAppAccessToken_HTTPTimeoutWithLiveContextRetries(t *testing.T) {
+	t.Parallel()
 	var attempts int32
 	config := testClientConfig(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&attempts, 1)

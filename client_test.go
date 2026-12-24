@@ -1991,6 +1991,7 @@ func TestMemoryTokenStorageLoad(t *testing.T) {
 }
 
 func TestWaitForContainerReadyRespectsContext(t *testing.T) {
+	t.Parallel()
 	// Serve IN_PROGRESS status so the poll loop blocks on the select
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

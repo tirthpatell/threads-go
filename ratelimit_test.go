@@ -74,6 +74,7 @@ func TestRateLimiter_WaitNotRateLimited(t *testing.T) {
 }
 
 func TestRateLimiter_WaitWithBackoff(t *testing.T) {
+	t.Parallel()
 	rl := NewRateLimiter(&RateLimiterConfig{
 		InitialLimit:      100,
 		BackoffMultiplier: 2.0,
@@ -401,6 +402,7 @@ func TestRateLimiter_WaitCompletesAfterReset(t *testing.T) {
 }
 
 func TestRateLimiter_WaitWithFrequentRateLimiting(t *testing.T) {
+	t.Parallel()
 	// Test the branch where lastRateLimitTime is recent (< 1 minute) to trigger backoff
 	rl := NewRateLimiter(&RateLimiterConfig{
 		InitialLimit:      100,

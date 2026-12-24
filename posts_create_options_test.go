@@ -226,6 +226,7 @@ func TestSetDefaults_LeavesNewOptionsOff(t *testing.T) {
 // container that is not ready at the first check is checked again one second
 // later, and that the published post is fetched and returned.
 func TestCreateImagePost_DefaultPolling(t *testing.T) {
+	t.Parallel()
 	server := newPublishFlowServer()
 	server.inProgress = 1
 	client := testClient(t, server)
@@ -248,6 +249,7 @@ func TestCreateImagePost_DefaultPolling(t *testing.T) {
 // TestCreateImagePost_ShorterPollInterval checks that a configured interval
 // replaces the one-second wait between status checks.
 func TestCreateImagePost_ShorterPollInterval(t *testing.T) {
+	t.Parallel()
 	const interval = 100 * time.Millisecond
 	server := newPublishFlowServer()
 	server.inProgress = 4
@@ -272,6 +274,7 @@ func TestCreateImagePost_ShorterPollInterval(t *testing.T) {
 // TestCreateCarouselPost_ShorterPollInterval checks that the configured
 // interval also applies to a carousel's children and to its own container.
 func TestCreateCarouselPost_ShorterPollInterval(t *testing.T) {
+	t.Parallel()
 	const interval = 100 * time.Millisecond
 	server := newPublishFlowServer()
 	server.inProgress = 4
