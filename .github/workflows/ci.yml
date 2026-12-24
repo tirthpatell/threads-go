@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -22,30 +26,40 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v7
     
+    # The runner image brings only the newer versions.
+    - name: Cache Go toolchain
+      if: matrix.go-version < 1.25
+      uses: actions/cache@v6
+      with:
+        path: /opt/hostedtoolcache/go/${{ matrix.go-version }}.*
+        key: go-toolchain-${{ runner.os }}-${{ matrix.go-version }}
+
     - name: Set up Go
+      id: go
       uses: actions/setup-go@v7
       with:
         go-version: ${{ matrix.go-version }}
         check-latest: true
-    
-    - name: Cache Go modules
-      uses: actions/cache@v6
+        cache: false
+
+    # setup-go's own cache only changes with go.mod, so it would go stale here.
+    - name: Restore build cache
+      id: cache
+      uses: actions/cache/restore@v6
       with:
-        path: |
-          ~/.cache/go-build
-          ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go-version }}-${{ hashFiles('**/go.sum', '**/go.mod') }}
-        restore-keys: |
-          ${{ runner.os }}-go-${{ matrix.go-version }}-
-    
+        path: ~/.cache/go-build
+        key: go-build-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', '**/*.go') }}
+        restore-keys: go-build-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
     - name: Download dependencies
       run: go mod download
     
     - name: Verify dependencies
       run: go mod verify
     
+    # With -race it reuses the packages the tests need as well.
     - name: Run go vet
-      run: go vet ./...
+      run: go vet -race ./...
     
     - name: Check formatting
       run: |
@@ -59,7 +73,16 @@ jobs:
       # -coverpkg scopes coverage to the library package only, excluding
       # examples/ which have no unit tests and
       # would otherwise drag the reported percentage down.
-      run: go test -short -race -coverprofile=coverage.out -coverpkg=github.com/tirthpatell/threads-go ./...
+      # -count=1: run them even if the restored cache holds a result.
+      run: go test -count=1 -short -race -coverprofile=coverage.out -coverpkg=github.com/tirthpatell/threads-go -parallel 16 ./...
+
+    # Pull requests start from the cache of main.
+    - name: Save build cache
+      if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/go-build
+        key: ${{ steps.cache.outputs.cache-primary-key }}
 
     - name: Extract coverage percentage
       if: github.ref == 'refs/heads/main' && matrix.go-version == '1.24'
@@ -92,5 +115,31 @@ jobs:
   govulncheck:
     runs-on: ubuntu-latest
     steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Go
+      id: go
+      uses: actions/setup-go@v7
+      with:
+        go-version: stable
+        check-latest: true
+        cache: false
+
+    - name: Find the newest govulncheck
+      id: tool
+      run: echo "version=$(go list -m -f '{{.Version}}' golang.org/x/vuln@latest)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache govulncheck
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/go/bin/govulncheck
+        key: govulncheck-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ steps.tool.outputs.version }}
+
+    - name: Install govulncheck
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: go install golang.org/x/vuln/cmd/govulncheck@${{ steps.tool.outputs.version }}
+
     - name: Run govulncheck
-      uses: golang/govulncheck-action@v1
+      run: govulncheck ./...

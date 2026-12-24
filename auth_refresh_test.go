@@ -186,6 +186,7 @@ func TestEnsureValidToken_SlowRefreshStillArrives(t *testing.T) {
 // TestEnsureValidToken_ExpiresWhileWaiting: the token lasts for less time than
 // the caller waits for its refresh, so the wait must not end with the old token.
 func TestEnsureValidToken_ExpiresWhileWaiting(t *testing.T) {
+	t.Parallel()
 	for name, status := range map[string]int{"refresh arrives": 200, "refresh is refused": 400} {
 		t.Run(name, func(t *testing.T) {
 			var refreshes, sentExpired atomic.Int32

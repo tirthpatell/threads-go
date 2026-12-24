@@ -770,6 +770,7 @@ func TestHTTPClient_DeadlineDuringRequestStopsRetries(t *testing.T) {
 }
 
 func TestHTTPClient_HTTPTimeoutWithLiveContextRetries(t *testing.T) {
+	t.Parallel()
 	var attempts int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&attempts, 1)
@@ -825,6 +826,7 @@ func TestHTTPClient_MethodsWithoutContext(t *testing.T) {
 }
 
 func TestHTTPClient_BodyReadCancellationIsNetworkError(t *testing.T) {
+	t.Parallel()
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(200)
@@ -875,6 +877,7 @@ func TestHTTPClient_BodyReadErrorWithLiveContextIsNetworkError(t *testing.T) {
 }
 
 func TestHTTPClient_StalledBodyOnWriteIsNotRetried(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)

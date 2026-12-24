@@ -264,6 +264,7 @@ func TestPublish_ReplyIsFoundAmongReplies(t *testing.T) {
 // TestPublishError: PublishContainer can settle a publish that was interrupted,
 // for which the caller needs the container's ID.
 func TestPublishError(t *testing.T) {
+	t.Parallel()
 	t.Run("refused", func(t *testing.T) {
 		api := publishAPI(map[string][]apiResponse{publishRoute: {{400, `{"error":{"message":"no","code":100}}`}}})
 		_, err := createImage(testClient(t, api))
@@ -499,6 +500,7 @@ func TestCreateAndPublishContainer(t *testing.T) {
 }
 
 func TestContainerPollTimeout(t *testing.T) {
+	t.Parallel()
 	api := publishAPI(map[string][]apiResponse{"GET /c1": {{200, `{"id":"c1","status":"IN_PROGRESS"}`}}})
 	client := testClient(t, api)
 	overrideConfig(client, func(cfg *Config) {
@@ -578,6 +580,7 @@ func TestCreateCarouselPost_ReportsTheChildThatFailed(t *testing.T) {
 }
 
 func TestPublishing_NilContext(t *testing.T) {
+	t.Parallel()
 	api := publishAPI(map[string][]apiResponse{
 		"GET /c1": {{200, `{"id":"c1","status":"IN_PROGRESS"}`}, {200, `{"id":"c1","status":"FINISHED"}`}},
 		"GET /1":  {{200, `{"id":"1","status":"FINISHED"}`}},
